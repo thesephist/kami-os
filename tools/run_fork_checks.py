@@ -29,6 +29,7 @@ checks = [
     "test_cine_flow",
     "test_navigation_presentation",
     "test_camera_dma_compat",
+    "test_camera_task_compat",
     "test_camera_session",
     "test_camera_still",
     "test_photos_navigation",

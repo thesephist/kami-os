@@ -31,7 +31,6 @@ legacy = [
     "lockRawShutter",
     "cine_bench_jpge",
     "readJpegGamma",
-    "__wrap_xTaskCreatePinnedToCore",
 ]
 for name in legacy:
     assert name not in symbols, "Legacy implementation remains linked: " + name
@@ -49,6 +48,8 @@ for name in ["hal::input::s_trace", "hal::input::s_traceArchive"]:
         name,
         a.diagnostics,
     )
+# Upstream v1.0.18 uses this wrapper to increase the SDK camera worker stack.
+assert "__wrap_xTaskCreatePinnedToCore" in symbols
 assert "hal::camera::configureCineIsp" in symbols
 assert "hal::camera::getFrame" in symbols
 print(
