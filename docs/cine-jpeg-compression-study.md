@@ -4,6 +4,8 @@
 
 QS is the OV3660 quantization-scale register: higher values mean stronger compression. It is not a percentage quality rating. The chosen change does not add software encoding or change resolution, frame clocks, exposure, WB, ISP gamma, vendor matrix, denoising or sharpening.
 
+> **Historical study.** The firmware sizes, sidecar schema, and camera apps below describe the November build. The unified Camera retains QS8 and uses version-3 JSON sidecars. See [current capture performance](capture-performance.md).
+
 ## Quality results
 
 Twelve fixed 3MP references × eleven scales (3, 4, 5, 6, 8, 10, 12, 16, 20, 24, 32) × three sampling modes (4:4:4, 4:2:2, 4:2:0) × standard/optimized Huffman tables: **792 baseline JPEG encodes**, plus three progressive probes.

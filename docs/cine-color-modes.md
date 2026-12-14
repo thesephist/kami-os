@@ -1,10 +1,10 @@
-# Cine Color modes
+# Camera Color modes
 
 The Color wheel cycles and wraps in both directions:
 
 **Sunny → Gold → Portra → Mono → Cool → Vivid → Sunny**.
 
-Cine starts on Sunny with the wheel controlling Color, displayed above SS. Turn
+Camera starts on Sunny with the wheel controlling Color, displayed above SS. Turn
 to cycle Color; click the wheel to switch to shutter. Click again to return to Color. The blue active row and
 both readouts appear for two seconds, then snap away. A opens Settings, which also
 has a Color row. Hold the wheel to restore Auto shutter/gain. Reopening starts on
@@ -48,14 +48,15 @@ also depends on the sensor's processing order and highlight tail; it is not a
 pixel-exact implementation of a final-RGB luminance curve. There is no grain,
 sharpening or extra full-resolution userspace processing.
 
-The selected tables occupy a few hundred read-only bytes. Mode changes use the
-existing bounded ISP transaction with register readback and rollback. There is
-no new task, heap allocation, image buffer, per-frame CPU color operation, LUT
-lookup, software encoder or camera resolution switch. Continuous AE/AGC,
-manual shutter/gain handoff, 8× gain ceiling, QS8 encoding and decoder ownership
-remain the existing production path. Captures wait for fresh frames after a
-profile change. Every photo's version-3 metadata records `color_mode`,
-`color_name`, `color_version: 2`, and `wb_preset: 1` alongside actual exposure.
+Changing Color uses the existing bounded ISP transaction with register readback
+and rollback. The sensor applies the profile to both the QVGA preview and 3MP
+still. Changing profiles requires no software grading or re-encoding. A still
+capture switches resolution and waits for a fresh frame. See [capture
+performance](capture-performance.md) for the sequence.
+
+When available, the version-3 JSON sidecar records `color_mode`, `color_name`,
+`color_version: 2`, and `wb_preset: 1`. See [auto exposure](cine-camera-auto-exposure.md)
+before interpreting shutter readings.
 
 ## Reproducible profile data
 
@@ -90,13 +91,10 @@ and firmware images do not belong in Git.
 
 ## Checks
 
-`tools/run_fork_checks.py --sdk` exercises the production input handlers, service
-lifecycle, all six profile bytes, signed wheel wrap including integer limits,
-fixed WB, manual/Auto exposure preservation, metadata, and every-register
-rollback under ASan/UBSan. The native renderer covers all six Color names and
-keeps the two-second popup timing and ordinary Instrument value font. Production
-symbol checks ensure instrumentation remains excluded. Host tests do not replace
-installation, real capture, appearance, or interactive device validation.
+The [fork checks](../CONTRIBUTING.md#local-fork-development) cover all six
+profiles, wheel wrap, overlay timing, fixed white balance, shutter and gain
+preservation, metadata, and ISP rollback. Check color appearance on a real
+device under representative lighting.
 
 ## Installed-device validation — 12 November 2026
 
@@ -113,7 +111,7 @@ hold-to-Auto with Color retained, and reopen-to-Sunny all passed. The shared
 photo allocator continued its existing numbering. Subjects moved between
 frames, so the photographic comparisons are not pixel-aligned accuracy tests.
 
-Static RAM remains **223,364 bytes**; flash use is **5,284,825 bytes**, 112 bytes
+That build used **223,364 bytes** of static RAM and **5,284,825 bytes** of flash, 112 bytes
 above the previous production build. No sensor-to-screen timing benchmark was
 performed for this parameter-only change. The device was left on Home, camera
 closed, with USB service access closed.
@@ -130,7 +128,7 @@ gamma curves, shutter/gain behavior and JPEG path are unchanged. This is a
 shared aesthetic correction, not a measurement/calibration of sensor WB.
 Shot metadata uses color revision 2 to distinguish the revised looks.
 
-The shared-tint firmware was rebuilt and installed on the scratch Kami. All 21
+In the November 2026 validation run, the shared-tint firmware was rebuilt and installed on the scratch Kami. All 21
 fork checks and all six native on-device captures passed at color revision 2,
 including unchanged WB/exposure, neutral Mono, controls/wrap and Auto restore.
 Protected metadata was preserved. RAM/flash use match the preceding build,

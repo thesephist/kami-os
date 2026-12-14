@@ -1,5 +1,7 @@
 # Stock Camera vs Cine camera
 
+> **Archived.** This comparison covers the former separate Camera and Cine apps. The unified Camera now switches from QVGA preview to 3MP capture, supports video and local upload admission, and releases SPI between JPEG chunks. See [current capture behavior](../capture-performance.md).
+
 Scope: OV3660 scratch hardware, upstream `cf3d1ce8ecfd7d4e4c63c52c9e25358dcdc52637`, and the selected **Cine** mode. Stock means the separate built-in Camera app with factory Default settings unless stated otherwise. Stock's saved settings can change its behavior.
 
 ## Image pipeline and controls
@@ -7,9 +9,9 @@ Scope: OV3660 scratch hardware, upstream `cf3d1ce8ecfd7d4e4c63c52c9e25358dcdc526
 | Area | Stock Camera | Cine mode |
 | --- | --- | --- |
 | Capture source | Sensor ISP → sensor JPEG; default VGA (640×480), selectable HD/Max, subject to sensor/memory limits. | Same ISP/JPEG hardware; always native 2048×1536, JPEG quality register **8**. No RAW reconstruction, software resizing, grading, sharpening, Filmic curve, or JPEG re-encoding on normal saves. |
-| JPEG quality | HAL chooses by size: VGA 6, HD 14, high resolution 12. Lower register value means higher quality. | Fixed 8, including preview source; see [compression study](cine-jpeg-compression-study.md). Saves the complete frame, not the cropped screen. |
+| JPEG quality | HAL chooses by size: VGA 6, HD 14, high resolution 12. Lower register value means higher quality. | Fixed 8, including preview source; see [compression study](../cine-jpeg-compression-study.md). Saves the complete frame, not the cropped screen. |
 | Exposure | Continuous sensor auto exposure/gain; Default AE target 0, gain ceiling index 0; night mode may extend frame intervals. Bright/Dark/Manual profiles available. | Starts with continuous sensor AE/AGC at the darker vendor target **−1**, real gain capped at 8×. Turning the SS wheel freezes the current gain and selects **1/1000–1/10 s** manually; holding the wheel restores Auto. Auto keeps native frame timing (about 75ms maximum exposure on the 3MP profile), with night extension disabled. |
-| White balance | Default Cloudy; Bright uses Sunny, Dark uses Auto; Manual exposes all presets. | Fixed Sunny sensor gains in all modes. The Color wheel cycles **Sunny → Gold → Portra → Mono → Cool → Vivid**, wrapping both directions; see [Color modes](cine-color-modes.md). |
+| White balance | Default Cloudy; Bright uses Sunny, Dark uses Auto; Manual exposes all presets. | Fixed Sunny sensor gains in all modes. The Color wheel cycles **Sunny → Gold → Portra → Mono → Cool → Vivid**, wrapping both directions; see [Color modes](../cine-color-modes.md). |
 | Tone transfer | Vendor gamma; Default contrast −1, brightness 0. | Fifteen sensor gamma points sampled from sRGB, plus the final-segment slope; Mono composes the selected classic contrast at those knots. Nominal EC 0. Bypasses SDE contrast/brightness. This is an approximation, not calibrated linear RAW → sRGB. |
 | Color | Vendor saturation −1 CMX table (about 90% of neutral chroma coefficients); the driver implements saturation by rewriting the matrix. | Sunny uses vendor **+1 saturation CMX** with the shared greenward tint correction and the sRGB approximation. Gold/Portra are fitted color-only film-reference matrices; Cool/Vivid use selected matrices; Mono zeros chroma and adds classic contrast through gamma. All run in sensor ISP; SDE and lens correction stay off. |
 | Detail | Vendor normal sharpness setting 0. | Manual sharpening offsets set to zero in sensor registers; no userspace sharpening. Normal sensor denoise remains. |
@@ -65,7 +67,7 @@ Home B opens Cine camera; the original Camera remains in the main application se
 
 Upstream sync: rebased onto v1.0.5 plus the legacy Staging recovery fix (`cf3d1ce`). Upstream changed OTA access/recovery and release tooling; all camera, gallery, printer and Home-shortcut source files match the pre-rebase fork exactly. Earlier hardware measurements in the validation log describe their named builds.
 
-Continuous-AE control, target and telemetry details: [Cine auto exposure](cine-camera-auto-exposure.md). Hold-to-sleep is consumed by Cine; outside Cine it retains the firmware's usual behavior.
+Continuous-AE control, target and telemetry details: [Cine auto exposure](../cine-camera-auto-exposure.md). Hold-to-sleep is consumed by Cine; outside Cine it retains the firmware's usual behavior.
 
 
 ## Canonical pipeline cleanup — November 12, 2026
@@ -76,7 +78,7 @@ ROM decoder reference path, RAW shutter/transport/stack wrappers and their
 obsolete tests. The existing JPEG DMA compatibility safeguards remain.
 
 `Session::open()` has one configuration: 2048×1536 sensor JPEG (now QS8 after the
-[compression study](cine-jpeg-compression-study.md)),
+[compression study](../cine-jpeg-compression-study.md)),
 selected Color ISP tables (Sunny defaults to sRGB/vendor +1), fixed Sunny WB and continuous hardware Auto
 exposure by default. `ColorMode` admits six fixed-Sunny profiles; manual/Auto
 exposure is separate from image treatment. Settings, freshness checks,

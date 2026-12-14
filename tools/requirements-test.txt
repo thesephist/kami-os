@@ -1,2 +1,2 @@
-# Synthetic JPEG gallery fixtures and image agreement checks (--sdk).
+# JPEG capture fixtures and gallery image comparisons.
 Pillow==11.3.0

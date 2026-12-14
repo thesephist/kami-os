@@ -1,5 +1,29 @@
 # Contributing
 
+## Local fork development
+
+Use Git, Python 3 with virtual environment support, and a host C++17 compiler with AddressSanitizer and UndefinedBehaviorSanitizer. FFmpeg and ffprobe enable additional video decoding checks. From the repository root, run
+
+```sh
+python3 -m venv .venv
+.venv/bin/python -m pip install platformio==6.2.0 -r tools/requirements-test.txt
+./build.sh
+.venv/bin/python tools/run_fork_checks.py --sdk
+.venv/bin/python tools/check_cine_build.py --elf .pio/build/esp32-s3-menu-n16r8-production/firmware.elf
+```
+
+The [build wrapper](build.sh) defaults to `.venv/bin/python` and caches PlatformIO under `${XDG_CACHE_HOME:-$HOME/.cache}/kami-os/platformio`. Override these with `KAMI_PYTHON` and `PLATFORMIO_CORE_DIR`. The first build downloads the pinned SDK and libraries. Omit `--sdk` to run the host checks without the gallery test that uses the built project's JPEGDEC dependency.
+
+To inspect rotary encoder events, run `./build.sh --diagnostics` and check the resulting ELF with
+
+```sh
+.venv/bin/python tools/check_cine_build.py --diagnostics --elf .pio/build/esp32-s3-menu-n16r8-diagnostics/firmware.elf
+```
+
+Keep one camera pipeline. For changes to shutter feedback or storage, review the [capture invariants and device checks](docs/capture-performance.md) and test on matching hardware. The historical design sheet generator, its renderer fixture, and its screenshot test were deliberately removed from this fork. Keep them out when resolving upstream merges.
+
+## Upstream contribution guidelines
+
 Public contributions open after the migration review is complete. Keep changes focused and include the reason, affected hardware, and verification results.
 
 Apps own workflows; screens own view lifecycles; services own operational sessions and cancellation; core owns reusable models and algorithms; HAL owns device access and bus policy. Preserve cleanup, memory budgets, rendering paths, and resource reservations. Do not put blocking network or device work in drawing callbacks.
@@ -39,12 +63,3 @@ GitHub’s original `published_at` timestamp converted to Pacific time, never th
 Pacific timestamp in the release notes. Historical
 entries stay as release records. For a tooling-only or repackaging release, say
 exactly that rather than inventing firmware fixes. See the [promotion runbook](docs/public-promotion.md).
-
-
-Cine development keeps one canonical camera pipeline. `./build.sh` builds the
-production target; `./build.sh --diagnostics` builds the same pipeline with
-only the opt-in upstream encoder trace. Legacy Cine inspection/profiling experiments
-have been removed. Run
-`python3 tools/run_fork_checks.py --sdk` after dependency installation, and check
-`tools/check_cine_build.py --elf PATH` (add `--diagnostics` for that target).
-Do not add experimental photographic modes to the production session.

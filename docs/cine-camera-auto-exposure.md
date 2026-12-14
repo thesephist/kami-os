@@ -1,6 +1,6 @@
-# Cine continuous auto exposure
+# Camera auto exposure
 
-Cine starts with the OV3660's continuous auto exposure and gain enabled. Sunny
+Camera starts with the OV3660's continuous auto exposure and gain enabled. Sunny
 white balance and the existing sRGB/vendor-matrix treatment remain the baseline.
 
 - The wheel starts in Color, with its readout above SS.
@@ -9,8 +9,8 @@ white balance and the existing sRGB/vendor-matrix treatment remain the baseline.
   the current gain is frozen when manual control starts.
 - Click the wheel to switch Color/SS. Changing Color preserves Auto or Manual exposure.
 - Hold the wheel for one second to restore Auto, select SS and reveal its readout.
-  Cine consumes this gesture in all its screens, so it cannot trigger standby.
-  After exiting Cine with A+B, the usual hold-to-sleep gesture works again.
+  Camera consumes this gesture while open. Outside Camera, the usual
+  hold-to-sleep gesture works again.
 - The SS value says `Auto` while automatic; manual mode shows the shutter speed.
   The existing two-second readout lifetime is unchanged.
 
@@ -39,7 +39,10 @@ live gain, including values above 4x, until Auto is restored.
 
 Capture sidecars record the automatic flag, AE target, sample validity and source. Auto's exposure
 sample is read near frame receipt; it is not embedded per-frame sensor metadata.
-A failed sample is recorded as unavailable and does not disable future captures.
+If sampling fails in Auto, the sidecar records `sample_valid: false` and keeps
+`sample_source: "live-after-frame"` to identify the attempted read. Check validity
+before using the values. EXIF omits ExposureTime and future captures remain enabled.
+See [capture performance](capture-performance.md) for the order of operations.
 
 The AE target is fixed at -1; the historical target-comparison command has been
 removed. Register changes are bounded, checked and rolled back on failure.

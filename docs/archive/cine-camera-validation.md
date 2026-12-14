@@ -1,5 +1,7 @@
 # Cine review validation
 
+> **Archived.** These are results for the individual builds named below. Paths under the local lab refer to private evidence outside the repository. See [current capture behavior](../capture-performance.md).
+
 Current source no longer contains Hello World or Photo Printer. Printer-specific
 Cine startup waits were removed with the printer worker. The entries below are
 historical results for their named builds; references to retained printer hooks
@@ -109,7 +111,7 @@ Local hardware evidence is retained in the scratch workspace at `.origami/artifa
 - The actual input handlers pass host checks for one explicit Select cue per mode switch, unchanged shutter/WB routing, settings editing and capture. Shared navigation lifecycle/cue tests pass; the usual haptic preference and cue deduplication remain respected.
 - Home B now pushes Cine camera. The main application selector's original Camera entry is unchanged. The opening/error hint was corrected to “A: back” to match the existing return behavior.
 - Final production build and reviewed SDK archive/linkage checks pass. The scratch application install verified recovery, flash, protected metadata and normal boot. On hardware: Home B → Cine; active/hidden overlays; WB mode retained after hiding; one Select effect start for one mode click; settings WB editing; native 2048×1536 save with the same saturation+1/sRGB pipeline; original Camera opened through the selector; Home B again opens Cine and restores Sunny/shutter defaults. The selector check resolves the Camera label because a dynamic Wi-Fi/update row may precede it.
-- The 18-state design PNG was rendered from the current viewfinder raster, Instrument font, app Scene builder and list styling using the supplied photo; it includes a real Home capture. Source-rendered menus omit variable system chrome. The optional Preparing state, four WB presets, settings browse/edit, capture/saved/failure and camera-error recovery are diagrammed. Private photo and rendered PNGs stay outside Git; `tools/render_cine_flow.py` and its host fixture are reusable with `--image`, `--output` and optional `--home`.
+- The 18-state design PNG was rendered from the current viewfinder raster, Instrument font, app Scene builder and list styling using the supplied photo; it includes a real Home capture. Source-rendered menus omit variable system chrome. The optional Preparing state, four WB presets, settings browse/edit, capture/saved/failure and camera-error recovery are diagrammed. The private photo and PNGs stayed outside Git. The historical renderer and fixture are available in commit `3647768`.
 
 Local evidence: `.origami/artifacts/cine-polish-design-20261109/device-results.json`, `device.log`, `cine-camera-flows.png` and its JSON manifest. Installed binary: `.origami/artifacts/cine-polish-final-20261109.bin`.
 
@@ -136,7 +138,7 @@ Private migration inventory, original text archive and verification results are 
 
 ## Final design review and v1.0.5 installation — November 9, 2026
 
-- The focused seven-screen sheet uses white annotations on black, actual Home/settings framebuffer captures, and production viewfinder renders with the supplied reference photo. Menu layout, glyph blending, safe-area placement, rounded rectangles and system chrome now use production routines. Both settings states match the installed device's entire 280×202 application area with zero differing pixels; dynamic status pixels are preserved in the captures. See [the design review notes](cine-camera-design-review.md) for reproduction and fidelity limits.
+- The focused seven-screen sheet uses white annotations on black, actual Home/settings framebuffer captures, and production viewfinder renders with the supplied reference photo. Menu layout, glyph blending, safe-area placement, rounded rectangles and system chrome now use production routines. Both settings states match the installed device's entire 280×202 application area with zero differing pixels; dynamic status pixels are preserved in the captures. See [the design review notes](cine-camera-design-review.md) for the original workflow and fidelity limits.
 - All 20 existing fork checks plus the new design-sheet regression passed. The production build and reviewed SDK/TLS linkage check passed (84 linked archives). The diagram work changes no firmware runtime source.
 - Installed the v1.0.5 production image built from `ce862cc` on the selected scratch device. Its previous v1.0.4 application was backed up and verified before writing; the new flash digest matched, and protected partition/NVS/OTA metadata and shipping data remained unchanged. Normal v1.0.5 boot was observed with no panic reported.
 - On the installed build, three Home B → Cine opens restored Sunny/shutter defaults; settings editing, wheel WB changes, readout hiding, native 2048×1536 capture and metadata, A+B → Home, and the original Camera through the application selector passed. The device was left at Home. This smoke test does not establish a fix for the separately reported intermittent camera-availability issue.
@@ -151,7 +153,7 @@ Private evidence: `.local/lab/.origami/artifacts/cine-session-final-20261109/` c
 - Hardware: startup/reopen Auto; 1/1000s and 1/10s manual selection; wheel-hold Auto restoration without standby; VTS 2095 → 1564 after slow manual exposure; WB preservation; settings hold; two native 2048×1536 JPEG saves with valid Auto/AE-level metadata; A+B → Home. The app was left at Home with the camera deinitialized.
 - The dim current scene produced 37,567µs at gain 4× for both neutral and −1 targets, consistent with an exposure limit. This confirms the control transitions but does **not** establish a visual brightness difference in that scene. The two captures took approximately 435ms and 440ms; these are scene-specific timings, not a performance bound.
 
-Private evidence: `.local/lab/.origami/artifacts/cine-auto-exposure-20261111/` contains the exact image/checksum, deployment log, device results, capture sidecars and first test attempt (a short-lived overlay expired before a delayed USB query). See [continuous-AE notes](cine-camera-auto-exposure.md) for controls and sensor limits.
+Private evidence: `.local/lab/.origami/artifacts/cine-auto-exposure-20261111/` contains the exact image/checksum, deployment log, device results, capture sidecars and first test attempt (a short-lived overlay expired before a delayed USB query). See [continuous-AE notes](../cine-camera-auto-exposure.md) for controls and sensor limits.
 
 ## Cine shutter sampling — November 11, 2026
 
@@ -289,7 +291,7 @@ No personal images or generated firmware are tracked in Git.
 
 ## JPEG compression baseline — November 12, 2026
 
-Selected native 3MP, 4:2:2 QS8; QS10 remains the documented secondary recommendation. The [compression study](cine-jpeg-compression-study.md) and [aggregate measurements](cine-jpeg-compression-results.json) cover 792 baseline encodes, three progressive probes, 34 device cases/306 decode-read-write repeats, and 110 received native-sensor samples. Every device preview hash matched the scalar reference.
+Selected native 3MP, 4:2:2 QS8; QS10 remains the documented secondary recommendation. The [compression study](../cine-jpeg-compression-study.md) and [aggregate measurements](../cine-jpeg-compression-results.json) cover 792 baseline encodes, three progressive probes, 34 device cases/306 decode-read-write repeats, and 110 received native-sensor samples. Every device preview hash matched the scalar reference.
 
 All 21 fork checks and linked production/SDK checks passed. Production image SHA-256 `64437ca411ac15798532715f72663a8ffcb8507d96a0ce8fd3b06edb17d39a7a` was flash-verified with protected data unchanged. The installed app passed controls, a native capture with all 128 QS8 table entries and metadata verified independently, three reopens and newest-first Photos integration; it was left at Home. Static RAM is unchanged; temporary transfer instrumentation is absent. Private evidence is retained under `.local/lab/.origami/artifacts/cine-jpeg-compression-20261112/`.
 

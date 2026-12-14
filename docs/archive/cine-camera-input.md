@@ -1,5 +1,7 @@
 # Cine and stock Camera shutter input
 
+> **Archived.** These November 2026 measurements compare two former camera apps. The unified Camera uses a QVGA preview and has a different capture schedule. See [current capture behavior](../capture-performance.md).
+
 On the current rev-4 device, A/B/C are sampled from the I2C button expander.
 Both camera apps use the same HAL edge/chord detector, and both take a photo on
 B release (`ButtonB_Tap`). The rotary encoder has separate GPIO interrupts; there
