@@ -1,3 +1,5 @@
+#include "services/photo_upload_backlog.h"
+#include "apps/media_adoption_app.h"
 #include "services/vibration.h"
 #include "apps/custom_apps_settings_app.h"
 #include "services/screen_brightness.h"
@@ -44,6 +46,8 @@
 #include "services/uploads.h"
 #include "services/device_fs.h"
 #include "hal/hal_sd.h"
+#include "apps/connect_phone_app.h"
+#include "apps/wifi_phone_app.h"
 #include "apps/wifi_setup_app.h"
 #include "nav_handler.h"
 #include "services.h"
@@ -67,6 +71,8 @@
 #include "sfx/sfx_lib.h"
 #include "ui/home_eyes.h"
 #include "ui/list_view.h"
+#include "ui/menu_list.h"
+#include "ui/choice_list.h"
 #include "ui/nav_controls.h"
 #include "ui/scene.h"
 #include "ui/edit_field.h"
@@ -98,6 +104,7 @@ enum Sub {
   SUB_SLEEP_TIMER,
   SUB_SENSORS_MENU,
   SUB_ABOUT,
+  SUB_SIGN_OUT,
 };
 static Sub s_sub    = SUB_MAIN;
 static int s_sel    = 0;
@@ -119,6 +126,38 @@ extern const ::scene::Screen kScreenSettingsSleepMenu;
 extern const ::scene::Screen kScreenSettingsSleepTimer;
 extern const ::scene::Screen kScreenSettingsSensorsMenu;
 extern const ::scene::Screen kScreenSettingsAbout;
+extern const ::scene::Screen kScreenSettingsSignOut;
+static bool s_signOutYes = false;
+static const char* s_signOutError = nullptr;
+
+// Sign-out confirmation: a full-panel four-row choice list (design-library/
+// sign-out, concept 01). Read-only Account and Device rows, then the encoder
+// picks between Stay signed in (default) and Sign out.
+static constexpr const char* kSignOutDeviceName = "Kami";
+// Account name, shortened with "..." so it never runs into its label.
+static void signOutAccountValue(char* out, size_t size) {
+  const auto account = services::account_info::snapshot();
+  strlcpy(out, account.name[0] ? account.name : "Signed in", size);
+  ui::choice_list::fitValue(out, size);
+}
+
+// Account and device above the Stay signed in / Sign out pills. `account`
+// must outlive the returned rows' use.
+static void signOutRows(const char* account, ui::choice_list::Row (&rows)[ui::choice_list::kRows]) {
+  using Row = ui::choice_list::Row;
+  rows[0] = Row::info("Account", account);
+  rows[1] = s_signOutError ? Row::notice(s_signOutError) : Row::info("Device", kSignOutDeviceName);
+  rows[2] = Row::choice("Stay signed in", !s_signOutYes);
+  rows[3] = Row::choice("Sign out", s_signOutYes);
+}
+
+template<class C> static void drawSignOut(C& c) {
+  char account[96];
+  signOutAccountValue(account, sizeof(account));
+  ui::choice_list::Row rows[ui::choice_list::kRows];
+  signOutRows(account, rows);
+  ui::choice_list::draw(c, rows);
+}
 
 static void showMain();
 static void showWifiMenu();
@@ -140,6 +179,7 @@ static void showAbout();
 // the dynamic labels (server/heart) update the right slots too.
 enum MainRow {
   ROW_WIFI = 0,
+  ROW_CONNECT_APP,
   ROW_SOUND,
   ROW_HAPTICS,
   ROW_BRIGHTNESS,
@@ -155,11 +195,13 @@ enum MainRow {
   ROW_UPLOADS,
   ROW_MANAGE_APPS,
   ROW_APP_DOWNLOADER,
+  ROW_SIGN_OUT,
   kRows,
 };
 
 static const char* kLabels[kRows] = {
     "WiFi",
+    "Connect to app",
     "Sound",
     "Haptics on",
     "Screen brightness",
@@ -175,6 +217,7 @@ static const char* kLabels[kRows] = {
     "Upload Queue",
     "Manage apps",
     "App Downloader",
+    "Sign out",
 };
 
 static char s_serverLabel[24] = "Server: Dev";
@@ -213,7 +256,7 @@ static void updateOtaChannelLabel() {
 
 enum WifiRow { WIFI_QR, WIFI_AUDIO, WIFI_HELP, WIFI_NETWORKS, kWifiRows };
 static const char* kWifiLabels[kWifiRows] = {
-    "Join WiFi (QR)", "Join Wi-Fi Audio", "How to Join WiFi", "Saved Networks"};
+    "Join with phone", "Join Wi-Fi Audio", "How to Join WiFi", "Saved Networks"};
 
 enum SoundRow { SOUND_MUSIC_OUTPUT, SOUND_SFX_VOLUME, kSoundRows };
 static const char* kSoundLabels[kSoundRows] = {
@@ -331,12 +374,19 @@ static void prepareWorkflow() {
   }
 }
 
+// "Sign out" is the last row and only listed while an account is linked: signed
+// out it led to a screen that said "Not linked" (smoke v0.1.235, 2026-12-03).
+static int mainRowCount() {
+  return core::secrets::backendConfig().apiKey[0] ? kRows : kRows - 1;
+}
+
 static void enterMainView() {
   s_valueEditing = false;
   s_sub        = SUB_MAIN;
   s_updateNotice = services::firmware_update::settingsUpdateAvailable();
   if (!s_preserveMainSelection) s_sel = s_updateNotice ? -1 : 0;
   if (!s_updateNotice && s_sel < 0) s_sel = 0;
+  if (s_sel >= mainRowCount()) s_sel = mainRowCount() - 1;  // e.g. just signed out from that row
   s_preserveMainSelection = false;
   s_needRedraw = true;
   updateServerLabel();
@@ -416,7 +466,7 @@ static ui::ListItem settingsMainItemFn(int idx, void*) {
     if (idx == -1) { item.label="Update available"; item.opensScreen=true; item.fg=kUiFg; setSettingsIcon(item,settings_icons::kDownload,s_sel==-1); return item; }
     item.label = (idx >= 0 && idx < kRows) ? kLabels[idx] : "";
     item.opensScreen = idx == ROW_WIFI || idx == ROW_UPLOADS || idx == ROW_SOUND ||
-                       idx == ROW_SLEEP || idx == ROW_SENSORS || idx == ROW_ABOUT || idx == ROW_REPLAY_TUTORIAL || idx == ROW_MANAGE_APPS || idx == ROW_APP_DOWNLOADER;
+                       idx == ROW_SLEEP || idx == ROW_SENSORS || idx == ROW_ABOUT || idx == ROW_REPLAY_TUTORIAL || idx == ROW_MANAGE_APPS || idx == ROW_APP_DOWNLOADER || idx == ROW_CONNECT_APP || idx == ROW_SIGN_OUT;
     item.fg = kUiFg;
     if(s_valueEditing && idx==s_sel) {
       static char draft[40];
@@ -426,7 +476,7 @@ static ui::ListItem settingsMainItemFn(int idx, void*) {
       else if(idx==ROW_OTA_CHANNEL) snprintf(draft,sizeof(draft),"Updates: %s",services::ota_client::releaseChannelName(static_cast<services::ota_client::ReleaseChannel>(s_valueDraft)));
       item.label=draft; item.editing=true; item.blinkOn=s_valueBlink;
     }
-    static const settings_icons::Icon* const icons[] = {&settings_icons::kWifi,&settings_icons::kVolume,&settings_icons::kToggle,&settings_icons::kBrightness,&settings_icons::kBell,&settings_icons::kTutorial,&settings_icons::kServer,&settings_icons::kMoon,&settings_icons::kSensors,&settings_icons::kChannel,&settings_icons::kDownload,&settings_icons::kPower,&settings_icons::kInfo,&settings_icons::kUpload,&settings_icons::kDelete,&settings_icons::kDownload};
+    static const settings_icons::Icon* const icons[] = {&settings_icons::kWifi,&settings_icons::kConnect,&settings_icons::kVolume,&settings_icons::kToggle,&settings_icons::kBrightness,&settings_icons::kBell,&settings_icons::kTutorial,&settings_icons::kServer,&settings_icons::kMoon,&settings_icons::kSensors,&settings_icons::kChannel,&settings_icons::kDownload,&settings_icons::kPower,&settings_icons::kInfo,&settings_icons::kUpload,&settings_icons::kDelete,&settings_icons::kDownload,&settings_icons::kPower};
     static_assert(sizeof(icons)/sizeof(icons[0]) == kRows, "Settings icon row mapping");
     if (idx >= 0 && idx < kRows) setSettingsIcon(item,*icons[idx],idx==s_sel);
     return item;
@@ -571,14 +621,15 @@ static void applySettingsSubListLayout(ui::ListView& list) {
   list.scrollbarRight = settings_layout::kSettingsSubListScrollbarRight;
 }
 
+static bool cleanMenuScreen();
 static bool scrollSettingsList(ui::ListView& list, int& selected, int count, int steps) {
   list.totalItems = count;
   list.selected = selected;
   list.scroll(steps);
   if (list.selected == selected) return false;
   selected = list.selected;
-  s_needRedraw = true;
-  hal::display::markAllDirty();
+  // Four-row menus repaint only the rows the focus change touches.
+  if (!cleanMenuScreen()) { s_needRedraw = true; hal::display::markAllDirty(); }
   return true;
 }
 
@@ -647,7 +698,7 @@ void onInput(hal::input::InputEvent ev) {
         const int index=(s_uploadView.index+ev.delta%count+count)%count;
         s_uploadView=settingsUploadQueue().view(nullptr,index);
         strlcpy(s_uploadId,s_uploadView.item.id,sizeof(s_uploadId));
-      } else s_uploadField=(s_uploadField+ev.delta%4+4)%4;
+      } else s_uploadField=(s_uploadField+ev.delta%5+5)%5;
       s_uploadNotice[0]=0; s_needRedraw=true;
       sfx::play(sfx::kSfxAlarmNavigate); return;
     }
@@ -664,13 +715,17 @@ void onInput(hal::input::InputEvent ev) {
         const auto result=settingsUploadQueue().forceSend(s_uploadId);
         uploadNotice(result==UploadQueue::ForceResult::Scheduled?"Attempt requested":
                      result==UploadQueue::ForceResult::Busy?"Another send is pending":
+                     result==UploadQueue::ForceResult::AccountRequired?"Connect account first":
+                     result==UploadQueue::ForceResult::StorageUnavailable?"Cannot save request":
                      result==UploadQueue::ForceResult::AlreadyUploading?"Already uploading":"Item no longer queued");
       } else if (s_uploadField == 2) {
         const bool reset=settingsUploadQueue().resetRetryHistory();
         uploadNotice(reset?"Retry history reset. Files kept.":"No queued items");
-      } else {
+      } else if (s_uploadField == 3) {
         requestFileSync();
         ::scene::switchTo(&app, &kScreenSettingsFileSync);
+      } else if (!apps::media_adoption::offerFromSettings()) {
+        uploadNotice(services::photo_upload_backlog::adoptionPending()?"Applying your last answer":"No unsynced photos found");
       }
       sfx::play(s_uploadField==0?sfx::kSfxAlarmOpen:sfx::kSfxAlarmSave);
       s_needRedraw=true; return;
@@ -691,15 +746,18 @@ void onInput(hal::input::InputEvent ev) {
 
   if (ev.type == ET::Scroll && ev.delta != 0) {
     const int steps = ev.delta;
-    if(s_sub==SUB_ABOUT) {
+    if(s_sub==SUB_SIGN_OUT) {
+      // Down moves to Sign out, up back to Stay signed in; no wrap-around.
+      const bool yes = steps > 0;
+      if (yes != s_signOutYes) { s_signOutYes = yes; s_needRedraw = true; sfx::play(sfx::kSfxAlarmNavigate); }
+    } else if(s_sub==SUB_ABOUT) {
       s_aboutList.scroll(steps); s_needRedraw=true; sfx::play(sfx::kSfxAlarmNavigate);
     } else if (s_sub == SUB_MAIN) {
-      const int prev = s_sel;
-      s_mainList.totalItems = kRows + (s_updateNotice ? 1 : 0);
+      s_mainList.totalItems = mainRowCount() + (s_updateNotice ? 1 : 0);
       s_mainList.selected = s_sel + (s_updateNotice ? 1 : 0);
       s_mainList.scroll(steps);
       s_sel = s_mainList.selected - (s_updateNotice ? 1 : 0);
-      if (prev != s_sel) { s_needRedraw = true; hal::display::markAllDirty(); }
+      // SUB_MAIN is a four-row menu: its view repaints the touched rows.
     } else if (s_sub == SUB_WIFI_MENU) {
       scrollSettingsList(s_wifiMenuList, s_wifiMenuSel, kWifiRows, steps);
     } else if (s_sub == SUB_SOUND_MENU) {
@@ -792,7 +850,7 @@ void onInput(hal::input::InputEvent ev) {
       if (s_wifiMenuSel == WIFI_QR || s_wifiMenuSel == WIFI_AUDIO || s_wifiMenuSel == WIFI_HELP) {
         s_resumeSub = SUB_WIFI_MENU;
         s_preserveMainSelection = true;
-        if(s_wifiMenuSel == WIFI_QR) NavHandler::instance().push(&apps::wifi_setup::app);
+        if(s_wifiMenuSel == WIFI_QR) NavHandler::instance().push(&apps::wifi_phone::app);  // QR stays on C there
         else if(s_wifiMenuSel == WIFI_AUDIO) apps::wifi_setup::beginAudio();
         else apps::tutorial::beginWifiSetup();
       } else {
@@ -874,11 +932,23 @@ void onInput(hal::input::InputEvent ev) {
       showWifiNetworks(false);
       return;
     }
+    if(s_sub == SUB_SIGN_OUT) {
+      if (!s_signOutYes) { showMain(); return; }
+      const auto result = services::account_info::signOut();
+      if (result == services::account_info::SignOutResult::SignedOut) { showMain(); return; }
+      s_signOutError = result == services::account_info::SignOutResult::Busy
+          ? "Device busy. Try again." : "Save failed. Try again.";
+      s_needRedraw = true;
+      return;
+    }
     if(s_sub == SUB_ABOUT) return;
     switch (s_sel) {
       case ROW_WIFI:
         showWifiMenu();
         return;
+      case ROW_CONNECT_APP:
+        s_resumeSub=SUB_MAIN;s_preserveMainSelection=true;
+        NavHandler::instance().push(&apps::connect_phone::app);return;
       case ROW_APP_DOWNLOADER:
         s_resumeSub=SUB_MAIN;s_preserveMainSelection=true;
         NavHandler::instance().push(&apps::app_store::app);return;
@@ -920,6 +990,10 @@ void onInput(hal::input::InputEvent ev) {
         return;
       case ROW_ABOUT:
         showAbout();
+        return;
+      case ROW_SIGN_OUT:
+        if (s_sel >= mainRowCount()) return;  // not listed while signed out
+        ::scene::switchTo(&app, &kScreenSettingsSignOut);
         return;
       default:
         return;
@@ -972,7 +1046,7 @@ static void buildSettingsScene(ui::scene::Scene& scene, int16_t width, int16_t h
                     kUiBg, settings_layout::kSettingsContentBgRadius,
                     settings_layout::kSettingsContentBgZ);
       applySettingsMainListLayout();
-      s_mainList.totalItems = kRows + (s_updateNotice ? 1 : 0);
+      s_mainList.totalItems = mainRowCount() + (s_updateNotice ? 1 : 0);
       s_mainList.selected = s_sel + (s_updateNotice ? 1 : 0);
       s_mainList.buildScene(scene,
                             settings_layout::kSettingsListAreaX,
@@ -1123,10 +1197,19 @@ static void buildSettingsScene(ui::scene::Scene& scene, int16_t width, int16_t h
                                    kUiSelBg, kUiSelFg, kUiBg, kUiPanel, kUiFg);
       break;
     }
+    case SUB_SIGN_OUT: {
+      // Scene mirror of drawSignOut() for preview tooling; the device paints
+      // the full-panel choice list directly.
+      char account[96]; signOutAccountValue(account,sizeof(account));
+      ui::choice_list::Row rows[ui::choice_list::kRows];
+      signOutRows(account,rows);
+      ui::choice_list::buildScene(scene,"signout",width,height,rows);
+      break;
+    }
     case SUB_ABOUT: {
       const auto account=services::account_info::snapshot();
       char rows[7][128];
-      snprintf(rows[0],sizeof(rows[0]),"kamiOS %s",OTA_FIRMWARE_VERSION);
+      snprintf(rows[0],sizeof(rows[0]),"Firmware: %s",OTA_FIRMWARE_VERSION);
       snprintf(rows[1],sizeof(rows[1]),"Account: %s",account.name);
       snprintf(rows[2],sizeof(rows[2]),"Build: %s",services::ota_client::buildKindName());
       snprintf(rows[3],sizeof(rows[3]),"Board: %s",OTA_HARDWARE_ID);
@@ -1160,6 +1243,9 @@ static void buildSettingsScene(ui::scene::Scene& scene, int16_t width, int16_t h
       refreshUploadView();
       const auto& v=s_uploadView;
       const auto counts=v.counts;
+      const bool failed=v.index>=0 && v.item.status==QSTATUS_FAILED;
+      const bool hasError=v.index>=0 && v.item.lastError[0] && v.item.status!=QSTATUS_UPLOADING;
+      const uint16_t cardBg=hasError?kUiErrorBg:kUiBg;
       const auto server=core::secrets::serverMode();
       char title[32],metric[12],name[40],state[80],position[24];
       snprintf(title,sizeof(title),"UPLOADS  /  %s",core::secrets::serverModeName(server));
@@ -1184,7 +1270,7 @@ static void buildSettingsScene(ui::scene::Scene& scene, int16_t width, int16_t h
       else if(strlen(v.item.fileName)>17) snprintf(name,sizeof(name),"%.14s...",v.item.fileName);
       else strlcpy(name,v.item.fileName,sizeof(name));
       if(!v.count) strlcpy(state,"Photos and recordings appear here",sizeof(state));
-      else if(v.item.status==QSTATUS_FAILED) snprintf(state,sizeof(state),"Failed: %.28s",v.item.lastError);
+      else if(failed) snprintf(state,sizeof(state),"Stopped: %.32s",v.item.lastError);
       else if(v.item.status==QSTATUS_UPLOADING) strlcpy(state,"Sending to your account",sizeof(state));
       else if(!online) strlcpy(state,"Waiting for WiFi",sizeof(state));
       else if(!configured) strlcpy(state,"Pair device in WiFi Setup",sizeof(state));
@@ -1192,30 +1278,37 @@ static void buildSettingsScene(ui::scene::Scene& scene, int16_t width, int16_t h
         strlcpy(state,"Account rejected - pair in WiFi Setup",sizeof(state));
       else if(v.paused) strlcpy(state,"Paused while Kami is busy",sizeof(state));
       else if(v.forced) strlcpy(state,"Send requested",sizeof(state));
-      else if(v.waitMs) snprintf(state,sizeof(state),"Retry in %lum %lus",
-          (unsigned long)(v.waitMs/60000u),(unsigned long)((v.waitMs/1000u)%60));
+      else if(v.waitMs) snprintf(state,sizeof(state),"%.28s | Retry %lus",
+          v.item.lastError[0]?v.item.lastError:"Waiting",(unsigned long)(v.waitMs/1000u));
+      else if(hasError) snprintf(state,sizeof(state),"%.28s | Retry pending",v.item.lastError);
       else strlcpy(state,"Ready to send",sizeof(state));
-      auto* card=scene.addRect("uploads.card",{12,120,(int16_t)(width-24),60},kUiBg,8,1);
+      auto* card=scene.addRect("uploads.card",{12,120,(int16_t)(width-24),60},cardBg,8,1);
       if(card) {card->strokeColor=kUiPanel;card->strokeWidth=1;}
-      scene.addLabel("uploads.file",{24,128,(int16_t)(width-48),24},name,kUiFg,kUiBg,2,ui::scene::TextAlign::TopLeft,2);
-      scene.addLabel("uploads.state",{24,157,(int16_t)(width-48),18},state,kUiMuted,kUiBg,1,ui::scene::TextAlign::TopLeft,2);
+      scene.addLabel("uploads.file",{24,128,(int16_t)(width-48),24},name,kUiFg,cardBg,2,ui::scene::TextAlign::TopLeft,2);
+      scene.addLabel("uploads.state",{24,157,(int16_t)(width-48),18},state,hasError?kUiFg:kUiMuted,cardBg,1,ui::scene::TextAlign::TopLeft,2);
       if(v.count) {
         snprintf(position,sizeof(position),"%d / %d",v.index+1,v.count);
         scene.addLabel("uploads.position",{static_cast<int16_t>(width-65),110,50,12},position,kUiMuted,kUiBg,1,ui::scene::TextAlign::TopLeft,2);
       }
-      static const char* const actions[]={"Browse files","Send file now","Reset retries","Sync web files"};
+      // 5th action: files captured by another account, including ones this account
+      // declined (spec: media-sync-ownership, "Finding declined photos again").
+      const char* const actions[]={"Browse files","Send file now","Reset retries","Sync web files",
+                                   "Search for unsynced photos"};
       const char* action=s_uploadEditing?"Turn file  C done":actions[s_uploadField];
       auto* actionCard=scene.addRect("uploads.action",{12,188,(int16_t)(width-24),32},kUiBg,6,1);
       if(actionCard) {actionCard->strokeColor=kUiFg;actionCard->strokeWidth=1;}
-      scene.addLabel("uploads.action.label",{24,192,(int16_t)(width-68),25},action,kUiFg,kUiBg,2,ui::scene::TextAlign::TopLeft,2);
+      // "Search for unsynced photos" is 279 px at size 2 (row: 212 px); the user chose
+      // to keep the wording at size 1 (156 px x 8 px), centred in the 25 px row.
+      const bool smallAction=!s_uploadEditing&&s_uploadField==4;
+      scene.addLabel("uploads.action.label",{24,(int16_t)(smallAction?200:192),(int16_t)(width-68),(int16_t)(smallAction?10:25)},
+                     action,kUiFg,kUiBg,smallAction?1:2,ui::scene::TextAlign::TopLeft,2);
       if(!s_uploadEditing) {
-        snprintf(position,sizeof(position),"%d/4",s_uploadField+1);
+        snprintf(position,sizeof(position),"%d/5",s_uploadField+1);
         scene.addLabel("uploads.action.index",{static_cast<int16_t>(width-45),195,32,17},position,kUiMuted,kUiBg,1,ui::scene::TextAlign::TopLeft,2);
       }
       const bool notice=s_uploadNotice[0] && millis()-s_uploadNoticeMs<3500u;
       scene.addLabel("uploads.hint",{16,224,(int16_t)(width-32),13},
-          notice?s_uploadNotice:"Turn: action   C: select   LB: back",kUiMuted,kUiBg,1,ui::scene::TextAlign::TopLeft,2);
-
+          notice?s_uploadNotice:failed?"Fix error, then use Send file now.":"Turn: action   C: select   LB: back",kUiMuted,kUiBg,1,ui::scene::TextAlign::TopLeft,2);
       break;
     }
   }
@@ -1276,7 +1369,33 @@ static void buildAboutScene(ui::scene::Scene& scene, int16_t width, int16_t heig
   buildSettingsScene(scene, width, height, SUB_ABOUT);
 }
 
+// Only the reviewed menu pages use full-panel chrome. Editors, saved-network
+// details and upload workflows retain their existing presentation.
+static ui::ListView* cleanMenuList(){
+ switch(s_sub){
+ case SUB_MAIN:s_mainList.totalItems=mainRowCount()+(s_updateNotice?1:0);s_mainList.selected=s_sel+(s_updateNotice?1:0);return &s_mainList;
+ case SUB_WIFI_MENU:s_wifiMenuList.totalItems=kWifiRows;s_wifiMenuList.selected=s_wifiMenuSel;return &s_wifiMenuList;
+ case SUB_SOUND_MENU:s_soundMenuList.totalItems=kSoundRows;s_soundMenuList.selected=s_soundMenuSel;return &s_soundMenuList;
+ case SUB_SLEEP_MENU:s_sleepMenuList.totalItems=kSleepRows;s_sleepMenuList.selected=s_sleepMenuSel;return &s_sleepMenuList;
+ case SUB_SENSORS_MENU:s_sensorsMenuList.totalItems=kSensorRows;s_sensorsMenuList.selected=s_sensorsMenuSel;return &s_sensorsMenuList;
+ case SUB_MUSIC_OUTPUT:s_musicList.totalItems=kMusicOutRows;s_musicList.selected=s_musicOutSel;return &s_musicList;
+ default:return nullptr;
+ }
+}
+static bool cleanMenuScreen(){return s_sub==SUB_MAIN||s_sub==SUB_WIFI_MENU||s_sub==SUB_SOUND_MENU||s_sub==SUB_SLEEP_MENU||s_sub==SUB_SENSORS_MENU||s_sub==SUB_MUSIC_OUTPUT;}
+static AppPresentation presentation(){return cleanMenuScreen()||s_sub==SUB_SIGN_OUT?AppPresentation{true,true,AppPresentation::StatusBar::Hidden}:AppPresentation{};}
+static ui::menu_list::State s_cleanViews[6];
+static int cleanMenuIndex(){switch(s_sub){case SUB_WIFI_MENU:return 1;case SUB_SOUND_MENU:return 2;case SUB_SLEEP_MENU:return 3;case SUB_SENSORS_MENU:return 4;case SUB_MUSIC_OUTPUT:return 5;default:return 0;}}
 void onDraw(TFT_eSprite& canvas) {
+  if(auto* list=cleanMenuList()) {
+    if(const auto band=s_cleanViews[cleanMenuIndex()].draw(canvas,*list,[](int i){return selectedIconItem(i);},millis(),s_needRedraw,s_iconDirty))hal::display::markDirtyRect(0,band.y0,280,band.y1-band.y0);
+    s_needRedraw=s_iconDirty=false;return;
+  }
+  if (s_sub == SUB_SIGN_OUT) {
+    if (s_needRedraw) { drawSignOut(canvas); hal::display::markAllDirty(); }
+    s_needRedraw = s_iconDirty = false;
+    return;
+  }
   if (!s_needRedraw) {
     if (s_iconDirty && !s_valueEditing) {
       const int selected = selectedIconRow();
@@ -1424,9 +1543,9 @@ static void screenTick(uint32_t now) {
   static Sub previousSub = SUB_MAIN;
   const int row = selectedIconRow();
   if (previousRow != row || previousSub != s_sub) {
+    if (previousSub != s_sub || !cleanMenuScreen()) s_needRedraw = true;
     previousRow = row; previousSub = s_sub;
     s_motionStart = now; s_motionFrame = 0;
-    s_needRedraw = true;
   }
   if (row < 0 || s_valueEditing) return;
   const uint8_t frame = ((now-s_motionStart)/settings_icons::kFrameMs)%settings_icons::kFrames;
@@ -1525,6 +1644,21 @@ static void showMain() {
   ::scene::switchTo(&app, &kScreenSettingsMain, ::scene::ScreenTransition::Back);
 }
 
+static void enterSignOut() {
+  s_sub = SUB_SIGN_OUT;
+  s_signOutYes = false;
+  s_signOutError = nullptr;
+  s_needRedraw = true;
+  hal::display::markAllDirty();
+}
+static void buildSignOutScene(ui::scene::Scene& graph, int16_t width, int16_t height) {
+  buildSettingsScene(graph, width, height, SUB_SIGN_OUT);
+}
+const ::scene::Screen kScreenSettingsSignOut = {
+  "Sign out", enterSignOut, nullptr, screenTick, onInput, onChord, onDraw,
+  "sign-out", buildSignOutScene,
+};
+
 static void showWifiMenu() {
   ::scene::switchTo(&app, &kScreenSettingsWifiMenu, s_sub != SUB_MAIN ? ::scene::ScreenTransition::Back : ::scene::ScreenTransition::Forward);
 }
@@ -1598,11 +1732,12 @@ static const ::scene::Screen* const kScreens[] = {
     &kScreenSettingsUploads,
     &kScreenSettingsFileSync,
     &kScreenSettingsAbout,
+    &kScreenSettingsSignOut,
 };
 
 App app = SCENE_APP_CATALOG_LIFECYCLE_HOOKS("Settings", "settings", &kScreenSettingsMain,
                             prepareWorkflow, prepareWorkflow, exitApp,
-                            "src/apps/settings_menu_app.cpp", kScreens, nullptr, nullptr);
+                            "src/apps/settings_menu_app.cpp", kScreens, presentation, nullptr);
 
 }  // namespace settings_menu
 }  // namespace apps

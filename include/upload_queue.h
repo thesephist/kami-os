@@ -42,7 +42,11 @@ namespace services { namespace uploads { bool ensureInit(); void tick(); } }
 
 class UploadQueue {
 public:
-    using NetworkAcquireCallback = bool (*)(uint32_t timeoutMs);
+    // Upload network admission outcome. Busy: another owner, a pause or a
+    // priority window; retry soon. LowMemory: internal RAM cannot meet the
+    // upload reserve even after reclaiming idle workers; retry with back-off.
+    enum class NetworkAdmission : uint8_t { Acquired, Busy, LowMemory };
+    using NetworkAcquireCallback = NetworkAdmission (*)(uint32_t timeoutMs);
     using NetworkReleaseCallback = void (*)();
 
     // Generate a unique file path inside the queue directory.
@@ -59,8 +63,10 @@ public:
     // mimeType: e.g. "image/jpeg", "audio/wav"
     // deleteAfterUpload: true for queue-owned temporary files; false for retained media
     // capturedAtUnix is sampled at capture, never at enqueue/upload.
+    // Success includes a durable pending-index request when all 20 slots are
+    // occupied. The service schedules it after the current worker releases.
     bool enqueue(const char* type, const char* filePath, const char* mimeType,
-                 bool deleteAfterUpload = true, uint32_t capturedAtUnix = 0);
+                 bool deleteAfterUpload = true, uint32_t capturedAtUnix = 0, bool automatic = false);
     enum class VideoEnqueue { Queued, AlreadyQueued, Busy, Full, Invalid, AccountRequired, AccountChanged, StorageUnavailable };
     // Explicit request for a finalized /videos/<name>.avi original. Brief SD
     // setup/manifest I/O; use a workflow action/service context, never a painter.
@@ -70,6 +76,7 @@ public:
     // a cancelled operation still owns this ID; retry after it acknowledges stop.
     // StorageUnavailable can be an ambiguous manifest write: media is retained,
     // and boot recovery may discover a successfully persisted pending request.
+    // Queued also covers a durable overflow request awaiting a working slot.
     VideoEnqueue enqueueVideo(const char* filePath);
     enum class MutationResult { Ready, Busy, Invalid, StorageUnavailable };
     class FileMutation {
@@ -96,8 +103,18 @@ public:
 
     // One mutex-protected observation; pending excludes active transfers.
     // retrying is the subset of pending items retaining a non-cancellation error.
-    struct Counts { int total = 0, pending = 0, failed = 0, active = 0, retrying = 0; uint32_t confirmed = 0; };
+    // stalled counts pending or in-flight items retaining such an error: work the
+    // queue is retrying, as opposed to fresh work it can still make progress on.
+    struct Counts { int total = 0, pending = 0, failed = 0, active = 0, retrying = 0, photos = 0, stalled = 0; uint32_t confirmed = 0, confirmedPhotos = 0; };
     Counts counts() const;
+    bool containsFile(const char* path) const;
+    /**
+     * Byte progress of the item most recently in flight, for the status-bar
+     * underline. Valid only while that item is still queued; retained between
+     * resumable video chunks. Any task; never blocks on network I/O.
+     */
+    struct ItemProgress { bool valid = false; uint32_t sent = 0, total = 0; };
+    ItemProgress itemProgress() const;
     int  size()         const { return counts().total; }
     int  pendingCount() const { return counts().pending; }
     int  failedCount()  const { return counts().failed; }
@@ -123,10 +140,15 @@ public:
     };
     // Copies a stable item under the queue mutex; IDs survive queue rotations.
     View view(const char* preferredId, int fallbackIndex = 0);
-    enum class ForceResult { Scheduled, Missing, AlreadyUploading, Busy };
+    enum class ForceResult { Scheduled, Missing, AlreadyUploading, Busy, AccountRequired, StorageUnavailable };
+    // UI/service action, never a painter: video requests durably start over
+    // against current credentials before scheduling. Original is preserved.
+    // In-flight work is never rebound; caller can retry after completion.
     ForceResult forceSend(const char* id);
     // Clears retry history, not files. An active transfer finishes normally.
     bool resetRetryHistory();
+    // svc_task: wake only account-held videos after identity/decision publication.
+    void retryAccountWaits();
 #ifdef ORIGAMI_DEV_SERIAL_INPUT
     static bool testControlsForDevelopment();
     static UploadQueue* controlPreviewForDevelopment();
@@ -172,7 +194,10 @@ private:
         Aborted,
         // Durable chunk/session progress or pending verification, never a final
         // receipt. Keep the item and media, yield the network lease, rotate fairly.
-        Progress
+        Progress,
+        // Owned by another account and not adopted (or declined) here: leave the
+        // queue without sending; the original stays on SD; not a delivery or failure.
+        Withdrawn
     };
 
     struct UploadResult {
@@ -200,6 +225,11 @@ private:
     // item or resume record reusing the identity of an in-flight completion.
     char m_inFlightId[sizeof(QueueItem::id)] = {};
     char m_inFlightPath[96] = {};
+    // Worker publishes, UI reads; guarded by m_progressMux (no blocking work).
+    mutable portMUX_TYPE m_progressMux = portMUX_INITIALIZER_UNLOCKED;
+    char m_progressId[24] = {};
+    uint32_t m_progressSent = 0, m_progressTotal = 0;
+    void reportProgress(const char* id, uint32_t sent, uint32_t total);
     char m_mutationPath[96] = {};
     bool m_resetAfterFlight = false;
 #ifdef ORIGAMI_DEV_SERIAL_INPUT
@@ -225,9 +255,11 @@ private:
     void notifyWorker();
     void retireWorker();
     NetworkAcquireCallback m_networkAcquire = nullptr;
+    uint8_t m_lowMemoryDeferrals = 0;  // svc_task only; reset by an admission
     NetworkReleaseCallback m_networkRelease = nullptr;
 
     uint32_t m_confirmedCount = 0; // Validated receipts since boot, guarded by m_mutex.
+    uint32_t m_confirmedPhotos = 0;
     Counts countsUnlocked() const; // Caller holds m_mutex.
     bool loadManifestUnlocked();
     bool loadManifestFileUnlocked(const char* path);
@@ -236,14 +268,7 @@ private:
     int forcedIndexUnlocked() const;
     bool applyResetAfterFlightUnlocked(QueueItem& item, bool succeeded);
     bool hasRunnableItem();
-    /**
-     * Make space for one new item by evicting the oldest expendable entry, in this priority order:
-     *   1) FAILED items (already given up — pure noise in the queue).
-     *   2) PENDING items that have exhausted their retry budget (about to fail anyway).
-     *   3) The oldest PENDING item (FIFO drop — last resort).
-     * Returns true if a slot was freed (or already free), false if the queue can't make room.
-     * Caller MUST hold `m_mutex`. The evicted file's SD copy is also deleted to reclaim space.
-     */
+    bool nextRunnableIsGalleryMedia();  // next item has a media receipt (needs identity)
     UploadResult uploadWithGalleryReceipt(QueueItem& item);
     UploadResult doUpload(QueueItem& item);
     UploadResult doVideoUpload(QueueItem& item);

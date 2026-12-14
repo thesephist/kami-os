@@ -43,6 +43,11 @@ static constexpr UBaseType_t PRIO_REALTIME   = 5;  // ui_task, mp3_play
 static constexpr BaseType_t CORE_UI  = 1;  // display pipeline / display-safe helpers
 static constexpr BaseType_t CORE_SVC = 0;  // all background tasks
 
+// The pinned camera SDK owns/deletes cam_task outside our application registry.
+// Its 2 KiB default overflowed in diagnostic vfprintf on COM56. The local linker
+// adapter supplies 4 KiB; this memory exists only while the camera is initialized.
+static constexpr uint32_t CAMERA_DRIVER_STACK_BYTES = 4096;
+
 // ── Task identifiers ─────────────────────────────────────────────────────────
 // One entry per FreeRTOS task.  The enum order must match kSpecs[] in hal_tasks.cpp.
 
@@ -102,6 +107,11 @@ const Spec& spec(Id id);
  * Logs the spawn (name, core, priority, stack) on success, and an error on
  * failure — useful for catching priority / stack misconfiguration at boot.
  */
+/** Phone setup only (UI task): while true, a widget_poll spawn that finds no
+ * heap block borrows the shared network stack once it is Free. The caller
+ * quiesces its owners (net_poll) first and restores them after widget_poll
+ * retires; deleteCurrent() returns the slot. */
+void allowWidgetPollOnNetworkStack(bool allow);
 TaskHandle_t spawn(Id id, TaskFunction_t fn, void* arg = nullptr);
 
 /** Self-delete after publishing service quiescence. UploadQ/NetPoll/OtaDownload/VideoCapture must use

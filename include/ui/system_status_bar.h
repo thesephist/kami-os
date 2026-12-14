@@ -31,6 +31,23 @@ class SystemStatusBar {
   const char* displayedClock() const { return shown_clock_; }
   // Last painted mask, for timing-sensitive bench checks without full USB frames.
   int8_t displayedWifiTier() const { return shown_wifi_tier_; }
+  // Last painted upload meter: filled pixels 0..31, or 255 when hidden.
+  uint8_t displayedSyncProgress() const { return shown_sync_progress_; }
+  // Display-only fixture for the sync glyph and its progress meter (no queue
+  // or network change). count 0 clears it; it also expires after 120 s.
+  static void setSyncFixture(uint16_t count, uint32_t sent, uint32_t total, bool blocked);
+  // Display-only rule fixture: feeds these inputs (instead of the live account,
+  // Wi-Fi and queue) through the same appearance rule as live work. Expires in
+  // 120 s; on=false clears it.
+  static void setSyncRuleFixture(bool on, bool linked, bool wifi, int pending, int active,
+                                 int stalled, int failed, uint8_t progress);
+  uint16_t displayedSyncCount() const { return shown_sync_count_; }
+  // 0 hidden, 1 upload, 2 download, 3 blocked (red capsule, closed cloud),
+  // 4 no account (grey cloud, struck-through person badge).
+  uint8_t displayedSyncDirection() const { return shown_sync_direction_; }
+  // Copy the next painted 280 x kSystemStatusBarH strip (RGB565) for bench proof.
+  static void requestCapture();
+  static const uint16_t* capturedStrip();  // nullptr until a requested capture lands
 #endif
 
  private:
@@ -50,9 +67,10 @@ class SystemStatusBar {
   bool last_bat_estimated_ = false;
   bool last_ext_power_ = false;
   bool last_ble_conn_ = false;
-  uint8_t last_sync_count_ = 0;
+  uint16_t last_sync_count_ = 0;
   uint8_t last_sync_frame_ = 0;
   uint8_t last_sync_direction_ = 0;
+  uint8_t last_sync_progress_ = 0xFF;
   uint16_t background_color_ = 0xFFFF;
   uint16_t last_background_color_ = 0xFFFF;
 
@@ -67,9 +85,10 @@ class SystemStatusBar {
   bool     shown_wifi_conn_ = false;
   bool     shown_ble_conn_  = false;
   bool     shown_red_alert_ = false;
-  uint8_t  shown_sync_count_ = 0;
+  uint16_t shown_sync_count_ = 0;
   uint8_t  shown_sync_frame_ = 0;
   uint8_t  shown_sync_direction_ = 0;
+  uint8_t  shown_sync_progress_ = 0xFF;
   char     shown_clock_[8]{};
 };
 

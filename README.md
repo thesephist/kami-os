@@ -1,6 +1,6 @@
 # thesephist/kami-os
 
-Personal fork of [kamiOS](https://github.com/Origami-Computing/origami-firmware-public), based on upstream v1.0.16 (`dfbd9a2`). The original README is in [UPSTREAM_README.md](UPSTREAM_README.md).
+Personal fork of [kamiOS](https://github.com/Origami-Computing/origami-firmware-public), based on upstream v1.0.18 (`6d92ec4`). The original README is in [UPSTREAM_README.md](UPSTREAM_README.md).
 
 The camera and gallery work developed here is now included upstream. This branch adopts upstream's unified Camera, QVGA viewfinder, 3MP capture, auto-exposure, color modes, video recording, photo uploads, and gallery behavior.
 

@@ -21,6 +21,7 @@
 #include <esp_system.h>
 #include <esp_ota_ops.h>
 #include <mbedtls/sha256.h>
+#include <mbedtls/base64.h>
 #include "sfx/sfx_typewriter.h"
 
 #include <ctype.h>
@@ -39,6 +40,7 @@
 #include "app.h"
 #include "services/wifi_provision.h"
 #include "apps/alarm_clock_app.h"
+#include "apps/connect_phone_app.h"
 #include "services/automation.h"
 #include "services/shipping.h"
 #include "apps/factory_test_app.h"
@@ -49,12 +51,14 @@
 #include "services/device_handoff.h"
 #include "control/device_handoff.h"
 #include "services/onboarding_progress.h"
+#include "sfx/product_sounds.h"
 #include "control/shipping.h"
 #include "services/alarms.h"
 #include "core/store.h"
 #include "core/board_time.h"
 #ifdef MENU_APP
 #include "apps/cine_camera_app.h"
+#include "apps/media_adoption_app.h"
 #include "apps/doodle_jump_app.h"
 #include "apps/trex_app.h"
 #include "apps/dumb_flappy_bird_app.h"
@@ -66,6 +70,7 @@
 #include "apps/voice_recorder_app.h"
 #include "core/recording_waveform.h"
 #include "apps/photos_app.h"
+#include "services/photo_upload_backlog.h"
 #include "apps/videos_app.h"
 #include "apps/tutorial_app.h"
 #include "apps/safe_area_app.h"
@@ -126,6 +131,10 @@
 #include "hal/hal_wifi.h"
 #include "hal/hal_ble.h"
 #include "nav_handler.h"
+#include "config/ui_layout.h"
+#include "services/account_info.h"
+#include "services/gallery_receipt.h"
+#include "hal/hal_photo_catalog.h"
 #include "services.h"
 #include "sfx/sfx.h"
 #include "sfx/sfx_lib.h"
@@ -238,6 +247,7 @@ static void printHelp() {
   Serial.println("  rot N              scroll by signed N");
   Serial.println("  menu               scroll once from Eyes into menu");
   Serial.println("  morning open|test|status  open settings / preview wake-up / inspect state");
+  Serial.println("  phone connect      open Settings > Connect to app (phone pairing visit)");
 #ifdef MENU_APP
   Serial.println("  morning routine     open the quote/reflection flow directly");
   Serial.println("  morning quote retry|seed|status  fetch, seed, or inspect today's quote");
@@ -251,7 +261,6 @@ static void printHelp() {
 #ifdef MENU_APP
   Serial.println("  display stats      field repaint and canvas transfer counters");
   Serial.println("  brightness [5..100|save|restore]  software dimming/status (set is temporary)");
-  Serial.println("  brightness pattern TARGET DRIVE SWAP | off  optical reference; DRIVE=-1 uses production curve");
 #endif
   Serial.println("  display recover    cold-cycle panel rail and reinitialize");
 #ifdef MENU_APP
@@ -266,9 +275,14 @@ static void printHelp() {
   Serial.println("  camera open        open the live Camera app");
   Serial.println("  hardware open|status|step audio|camera|recording [INDEX]  inspect isolated Hardware Test steps");
   Serial.println("  photos status      report gallery count, selection, and rendered pixels");
+  Serial.println("  photos receipts    list saved photos and whether each is delivered to this account");
+  Serial.println("  photos loader [video] [ms]  paint a Photos loading screen for screenshots");
   Serial.println("  camera settle RUN FRAMES REPEAT  VGA trial; FRAMES=-1 for 600ms baseline");
 #endif
   Serial.println("  battery icon PERCENT 0|1 [-1|0|1] | off | status (display-only, 120s)");
+  Serial.println("  sync fixture COUNT SENT TOTAL [blocked] | off   upload glyph/meter (display-only, 120s)");
+  Serial.println("  sync progress status   in-flight upload bytes and painted meter pixels");
+  Serial.println("  sync capture | sync capture dump   copy next painted status strip, then print it as RGB565");
   Serial.println("  battery test       read BQ27220 SOC/voltage/current/capacity");
   Serial.println("  battery mode host|gauge   select displayed SOC (saved)");
   Serial.println("  battery scale -10        signed current multiplier, |scale|=0.1..20 (saved)");
@@ -367,12 +381,14 @@ static void printHelp() {
   Serial.println("  api status         show API key state");
   Serial.println("  api set KEY        persist API key");
   Serial.println("  api clear          clear account key and device token");
+  Serial.println("  api suspend|resume  real sign-out with the key parked; restore it");
   Serial.println("  ota auth status    show OTA credential state");
   Serial.println("  ota auth set TOKEN persist OTA access key (64 hex)");
   Serial.println("  ota auth clear     remove persisted OTA token");
   Serial.println("  ota status         show OTA build, hardware, channel, and hold");
   Serial.println("  ota channel NAME   select public/private/staging using normal access checks");
   Serial.println("  queue status       show upload order, attempts, turn, and cooldown");
+  Serial.println("  queue resend /photos/NAME  manual upload request for one saved photo");
   Serial.println("  queue enqueue image|audio /upload_queue/test-NAME  enqueue retained test media");
   Serial.println("  queue enqueue video /videos/test-NAME.avi         enqueue retained video fixture");
   Serial.println("  queue clear        clear live upload queue + persisted manifest");
@@ -691,13 +707,20 @@ static const char* outputRouteName(hal::audio::OutputRoute route) {
 }
 
 static void printOutputRoute() {
-  uint8_t hp = 0, spk = 0;
+  uint8_t hp = 0, spk = 0, hpl = 0, hpr = 0;
   const bool regsOk = hal::audio::readRegister(1, 31, &hp) &&
-                      hal::audio::readRegister(1, 32, &spk);
-  Serial.printf("[audio-output] mode=%s effective=%s jack=%u regsOk=%d HP=0x%02X SPK=0x%02X\n",
+                      hal::audio::readRegister(1, 32, &spk) &&
+                      hal::audio::readRegister(1, 40, &hpl) &&
+                      hal::audio::readRegister(1, 41, &hpr);
+  const hal::audio::HeadphoneMuteStats m = hal::audio::headphoneMuteStats();
+  // HP=P1R31 (bits 7/6 = HPL/HPR powered); HPL/HPR=P1R40/41 (bit 2 = unmuted).
+  Serial.printf("[audio-output] mode=%s effective=%s jack=%u regsOk=%d HP=0x%02X SPK=0x%02X "
+                "HPL=0x%02X HPR=0x%02X hpAmp=%s unmutes=%lu mutes=%lu\n",
                 outputRouteName(hal::audio::getOutputRoute()),
                 outputRouteName(hal::audio::getEffectiveOutputRoute()),
-                hal::audio::headsetStatus(), regsOk ? 1 : 0, hp, spk);
+                hal::audio::headsetStatus(), regsOk ? 1 : 0, hp, spk, hpl, hpr,
+                ((hp & 0xC0) && ((hpl & 0x04) || (hpr & 0x04))) ? "LIVE" : "off",
+                (unsigned long)m.unmutes, (unsigned long)m.mutes);
 }
 
 static void runHeadphoneTest() {
@@ -2358,6 +2381,20 @@ static bool handleWifiCommand(const char* rawLine) {
   }
 #endif
 
+  // `wifi forget all`: same owner as Settings > Wi-Fi > Delete, used to put a
+  // development board back into the unpaired first-boot state.
+  if (strcasecmp(cmd, "forget") == 0) {
+    char what[8];
+    if (!nextToken(line, what, sizeof(what)) || strcasecmp(what, "all") != 0) {
+      Serial.println("[wifi-dev] usage: wifi forget all");
+      return true;
+    }
+    const int removed = services::wifi_provision::forgetAll();
+    Serial.printf("[wifi-dev] forget removed=%d remaining=%d\n", removed,
+                  core::secrets::wifiNetworkCount());
+    return true;
+  }
+
   if (strcasecmp(cmd, "connect") == 0) {
     const bool ok = connectSavedWifi();
     Serial.printf("[wifi-dev] connect started=%u\n", ok ? 1 : 0);
@@ -2388,6 +2425,7 @@ static bool handleWifiCommand(const char* rawLine) {
     memset(&credentials, 0, sizeof(credentials));
     memset(raw, 0, sizeof(raw));
     Serial.printf("[wifi-dev] provision accepted=%u\n", accepted ? 1u : 0u);
+    printWifiStatus();
     return true;
   }
 
@@ -2445,7 +2483,7 @@ static bool handleBackendCommand(const char* rawLine) {
 }
 
 static void printApiUsage() {
-  Serial.println("[api-dev] usage: api status | fingerprint | set KEY | clear");
+  Serial.println("[api-dev] usage: api status | fingerprint | set KEY | clear | suspend | resume");
 }
 
 static bool handleApiCommand(const char* rawLine) {
@@ -2468,6 +2506,22 @@ static bool handleApiCommand(const char* rawLine) {
   if (strcasecmp(cmd, "clear") == 0) {
     const bool ok = core::secrets::setApiKey("");
     Serial.printf("[api-dev] clear ok=%u len=%u\n", ok ? 1 : 0,
+                  (unsigned)strlen(core::secrets::backendConfig().apiKey));
+    return true;
+  }
+  if (strcasecmp(cmd, "suspend") == 0) {
+    // The real sign-out path (radio drained first); the key is parked, not shown.
+    const auto result = services::account_info::signOutForDevelopment();
+    Serial.printf("[api-dev] suspend result=%s linked=%u\n",
+                  result == services::account_info::SignOutResult::SignedOut ? "signed-out" :
+                  result == services::account_info::SignOutResult::Busy ? "busy" : "save-failed",
+                  core::secrets::backendConfig().apiKey[0] ? 1u : 0u);
+    return true;
+  }
+  if (strcasecmp(cmd, "resume") == 0) {
+    const bool ok = core::secrets::resumeAccountForDevelopment();
+    Serial.printf("[api-dev] resume ok=%u linked=%u len=%u\n", ok ? 1u : 0u,
+                  core::secrets::backendConfig().apiKey[0] ? 1u : 0u,
                   (unsigned)strlen(core::secrets::backendConfig().apiKey));
     return true;
   }
@@ -2550,6 +2604,15 @@ static bool handleManufacturingCommand(const char* rawLine) {
   if(!strcmp(line,"inventory")){services::manufacturing::printInventory();return true;}
   if(!strncmp(line,"verify-image ",13)){unsigned long n=0;char expected[65]={},extra=0;bool ok=sscanf(line+13,"%lu %64s %c",&n,expected,&extra)==2&&services::manufacturing::verifyImage(n,expected);Serial.println(ok?"MFG OK image-verified":"MFG ERR image-mismatch");return true;}
   if(!strncmp(line,"image ",6)){char* end=nullptr;unsigned long n=strtoul(line+6,&end,10);if(!end||*end||!services::manufacturing::printImageHash(n))Serial.println("MFG ERR image");return true;}
+  if(!strncmp(line,"server ",7)){
+    // Development: choose the backend (same owner as Settings → Server).
+    const char* v=line+7;using M=core::secrets::ServerMode;
+    const bool known=!strcmp(v,"prod")||!strcmp(v,"staging")||!strcmp(v,"dev");
+    const M mode=!strcmp(v,"staging")?M::Staging:!strcmp(v,"dev")?M::Dev:M::Prod;
+    const bool ok=known&&services::agent_transport::selectServerMode(mode);
+    Serial.printf("MFG %s server=%s url=%s\n",ok?"OK":"ERR",core::secrets::serverModeName(core::secrets::serverMode()),core::secrets::backendConfig().url);
+    return true;
+  }
   if(!strcmp(line,"unlink CONFIRM")||!strcmp(line,"unlink confirm")){
     bool ok=core::secrets::setApiKey("")&&core::secrets::setDeviceToken("");
     Serial.println(ok?"MFG OK unlink":"MFG ERR unlink");return true;
@@ -2907,6 +2970,13 @@ static bool handleMp3VolumeCommand(char* line) {
 }
 
 static bool handleSfxVolumeCommand(char* line) {
+  // Play one product cue by index (WaterDrop=0 … LibraryClose=8) to check level.
+  if (strncmp(line, "sfx product ", 12) == 0) {
+    const int index = atoi(line + 12);
+    const bool ok = index >= 0 && index <= 8 && sfx::product::play((sfx::product::Sound)index);
+    Serial.printf("[sfx-product] request=%d played=%u\n", index, ok ? 1u : 0u);
+    return true;
+  }
   if (strcmp(line, "sfx volume") == 0 || strcmp(line, "sound volume") == 0) {
     const int ui = sfx::volume();
     const int gainBp = sfx::scaledVolumeBasisPoints();
@@ -3120,7 +3190,7 @@ static void handleLine(char* line, uint32_t nowMs) {
 
   if(!strcmp(line,"net confirm-onboarding")){services::net_poll::requestOnboardingRegistration();Serial.println("[net-dev] onboarding confirmation queued");return;}
   if(!strcmp(line,"net retry-test")){services::net_poll::printRegistrationRetryCheck(Serial);return;}
-  if(!strcmp(line,"net status")){services::net_poll::printStatus(Serial);return;}
+  if(!strcmp(line,"net status")){services::net_poll::printStatus(Serial);services::background_network::printPeriodicBlockers();return;}
 #ifdef MENU_APP
   if (!strncmp(line,"store code ",11)) {
     Serial.printf("[store] code=%s\n",apps::app_store::submitStoreCode(line+11)?"accepted":"rejected");return;
@@ -3150,6 +3220,13 @@ static void handleLine(char* line, uint32_t nowMs) {
   }
   if (strcmp(line, "tutorial status") == 0) {
     apps::tutorial::printStatus();
+    return;
+  }
+  // Development boards: record setup as finished so boot opens Home, not the
+  // tutorial. Uses the production schema owner; the next boot reads it.
+  if (strcmp(line, "tutorial complete") == 0) {
+    const bool saved = services::onboarding_progress::save(0, true);
+    Serial.printf("[tutorial-dev] complete saved=%u (reboot to apply)\n", saved ? 1u : 0u);
     return;
   }
   if (strcmp(line, "tutorial reboot") == 0) {
@@ -3206,6 +3283,19 @@ static void handleLine(char* line, uint32_t nowMs) {
   if (handleBackendCommand(raw)) return;
   if (handleApiCommand(raw)) return;
   if (handleOtaAuthCommand(raw)) return;
+  // Kami Link over USB for desktop QA (hal::ble::serialLink*): "plink open",
+  // "plink close", "plink <base64 frame>". Replies arrive as "PLINK <base64>".
+  // Before lowerTrim: base64 is case-sensitive.
+  if (strncmp(raw, "plink ", 6) == 0) {
+    const char* arg = raw + 6;
+    if (!strcmp(arg, "open")) { hal::ble::serialLinkOpen(); Serial.println("PLINK-OPEN"); return; }
+    if (!strcmp(arg, "close")) { hal::ble::serialLinkClose(); Serial.println("PLINK-CLOSED"); return; }
+    uint8_t frame[hal::ble::kSerialLinkMtu];
+    size_t length = 0;
+    if (mbedtls_base64_decode(frame, sizeof(frame), &length, reinterpret_cast<const unsigned char*>(arg), strlen(arg)) != 0 ||
+        !hal::ble::serialLinkPush(frame, length)) Serial.println("PLINK-DROP");
+    return;
+  }
 
   lowerTrim(line);
   if (!line[0]) return;
@@ -3250,6 +3340,17 @@ static void handleLine(char* line, uint32_t nowMs) {
         (unsigned long)s.starts, (unsigned long)s.clipped, (unsigned long)s.maxDecodeUs,
         s.lowDb, s.midDb, s.highDb, s.protocol);
     if (!s.listening) Serial.printf("[ggwave] error=%s\n", services::ggwave_receiver::error());
+    return;
+  }
+  if (strcmp(line, "phone connect") == 0) {
+    // QA: same screen as Settings > Connect to app; BLE advertises while shown.
+    if (!services::automation::wantsInputCapture()) {
+      services::notifyUserActivity();
+      hal::display::exitOptimizedRender();
+      if (NavHandler::instance().top() != &apps::connect_phone::app)
+        NavHandler::instance().push(&apps::connect_phone::app);
+    }
+    Serial.println("[phone-link] dev: connect visit requested");
     return;
   }
   if (strcmp(line, "morning open") == 0) {
@@ -3576,15 +3677,26 @@ static void handleLine(char* line, uint32_t nowMs) {
       return;
     }
     services::uploads::queue().dumpDebugState();
+    const auto counts=services::uploads::queue().counts();
+    Serial.printf("PHOTO BACKLOG pending=%lu scheduled=%d capacity=%u\n",
+                  (unsigned long)services::photo_upload_backlog::pending(counts),counts.photos,UPLOAD_QUEUE_MAX_ITEMS);
+    return;
+  }
+  if (strncmp(line, "queue resend ", 13) == 0) {
+    // Same call as Photos > Upload on one saved photo (a manual request). The
+    // worker's receipt re-check decides whether anything is actually sent.
+    char path[96] = {}, extra = 0;
+    const bool valid = sscanf(line + 13, "%95s %c", path, &extra) == 1 && !strncmp(path, "/photos/", 8) &&
+                       !strstr(path, "..") && services::uploads::ensureInit();
+    const bool ok = valid && services::uploads::queue().enqueue("image", path, "image/jpeg", false);
+    Serial.printf("QUEUE RESEND %s %s\n", ok ? "OK" : "ERR", path);
     return;
   }
   if (strncmp(line, "queue enqueue ", 14) == 0) {
     char type[8] = {}, path[96] = {}, extra = 0;
     const bool valid = sscanf(line + 14, "%7s %95s %c", type, path, &extra) == 2 &&
         (((!strcmp(type, "image") || !strcmp(type, "audio")) && !strncmp(path, "/upload_queue/test-", 19)) ||
-         (!strcmp(type,"video") && !strncmp(path,"/videos/test-",13)) ||
-          (!strcmp(type,"audio") && !strncmp(path,"/recordings/test-",17)) ||
-          (!strcmp(type,"image") && !strncmp(path,"/photos/test-",13))) && !strstr(path, "..");
+         (!strcmp(type,"video") && !strncmp(path,"/videos/test-",13))) && !strstr(path, "..");
     if (!valid || !services::uploads::ensureInit()) {
       Serial.println("QUEUE ENQUEUE ERR args_or_storage");
       return;
@@ -3594,6 +3706,14 @@ static void handleLine(char* line, uint32_t nowMs) {
     const bool ok = services::uploads::queue().enqueue(type, path,
         !strcmp(type, "image") ? "image/jpeg" : !strcmp(type,"video") ? "video/x-msvideo" : "audio/wav", false);
     Serial.printf("QUEUE ENQUEUE %s\n", ok ? "OK" : "ERR");
+    return;
+  }
+  if (!strcmp(line,"queue scan status") || !strcmp(line,"queue scan pause") || !strcmp(line,"queue scan resume")) {
+    if(!strcmp(line,"queue scan pause"))services::photo_upload_backlog::setDiscoveryPausedForDevelopment(true);
+    if(!strcmp(line,"queue scan resume"))services::photo_upload_backlog::setDiscoveryPausedForDevelopment(false);
+    const auto s=services::photo_upload_backlog::discoveryStatsForDevelopment();
+    Serial.printf("PHOTO SCAN paused=%u ticks=%lu entries=%lu elapsedMs=%lu maxTickMs=%lu\n",unsigned(s.paused),
+      (unsigned long)s.ticks,(unsigned long)s.entries,(unsigned long)s.milliseconds,(unsigned long)s.maxMilliseconds);
     return;
   }
   if (strcmp(line, "queue clear") == 0 || strcmp(line, "upload queue clear") == 0) {
@@ -3929,9 +4049,144 @@ static void handleLine(char* line, uint32_t nowMs) {
     apps::hardware_test::dumpDiagnosticStatus(Serial);
     return;
   }
+  if (strncmp(line, "photos wait-anim ", 17) == 0) {
+    const bool on = line[17] == '1';
+    apps::photos::setWaitAnimationForDevelopment(on);
+    Serial.printf("[photos-loader] wait_anim=%d\n", on ? 1 : 0);
+    return;
+  }
+  if (strncmp(line, "photos loader", 13) == 0) {
+    // photos loader [video] [ms]
+    services::notifyUserActivity();
+    const char* rest = line + 13;
+    while (*rest == ' ') ++rest;
+    const bool video = strncmp(rest, "video", 5) == 0;
+    if (video) rest += 5;
+    const uint32_t ms = (uint32_t)strtoul(rest, nullptr, 10);
+    Serial.printf("[photos-loader] video=%d ms=%lu ok=%d\n", video ? 1 : 0, (unsigned long)ms,
+                  apps::photos::previewLoaderForDevelopment(video, ms) ? 1 : 0);
+    return;
+  }
   if (strcmp(line, "photos status") == 0) {
     services::notifyUserActivity();
     apps::photos::dumpStatus(Serial);
+    return;
+  }
+  if (strcmp(line, "sd bench") == 0) {
+    // Bench only: does receipt cost scale with the size of /upload_queue? Counts the
+    // entries, then times the same lookup and write+rename there and in a fresh folder.
+    auto countIn = [](const char* d) {
+      hal::sd::DirectoryReader dir; if (!hal::sd::openDirectory(d, dir)) return -1;
+      char name[256]; bool isDirectory = false; int n = 0;
+      while (hal::sd::nextDirectoryEntry(dir, name, sizeof(name), isDirectory) == hal::sd::DirectoryResult::Entry) {
+        ++n; if (!(n & 31)) core::watchdog::feed();
+      }
+      hal::sd::closeDirectory(dir); return n;
+    };
+    auto bench = [](const char* d) {
+      char miss[96], tmp[96], dst[96];
+      snprintf(miss, sizeof(miss), "%s/zz-bench-missing", d);
+      snprintf(tmp, sizeof(tmp), "%s/zz-bench.tmp", d);
+      snprintf(dst, sizeof(dst), "%s/zz-bench.receipt", d);
+      static const uint8_t body[] = "v2\nowner -\n";
+      uint32_t t0 = micros(); hal::sd::exists(miss);
+      uint32_t t1 = micros(); const bool w = hal::sd::writeFile(tmp, body, sizeof(body) - 1);
+      uint32_t t2 = micros(); const bool r = hal::sd::replaceFile(tmp, dst);
+      uint32_t t3 = micros();
+      hal::sd::removeFile(dst);
+      Serial.printf("[sd-bench] dir=%s exists_us=%lu write_us=%lu replace_us=%lu ok=%u%u\n", d,
+                    (unsigned long)(t1 - t0), (unsigned long)(t2 - t1), (unsigned long)(t3 - t2), w, r);
+    };
+    hal::sd::ensureDir("/zz_bench");
+    Serial.printf("[sd-bench] entries upload_queue=%d photos=%d zz_bench=%d\n",
+                  countIn("/upload_queue"), countIn("/photos"), countIn("/zz_bench"));
+    for (int i = 0; i < 3; ++i) { bench("/upload_queue"); bench("/zz_bench"); }
+    return;
+  }
+  if (strcmp(line, "photos receipts") == 0) {
+    // Read-only: each saved photo and whether its receipt matches this account.
+    hal::sd::DirectoryReader dir;
+    if (!hal::sd::openDirectory("/photos", dir)) { Serial.println("[photo-receipts] error=open"); return; }
+    char name[256]; bool isDirectory = false; int count = 0;
+    while (count < 200 && hal::sd::nextDirectoryEntry(dir, name, sizeof(name), isDirectory) == hal::sd::DirectoryResult::Entry) {
+      // A gallery walk on ui_task can outlast the 15 s task watchdog while the
+      // discovery scan shares the card (seen right after an OTA reboot).
+      core::watchdog::feed();
+      if (isDirectory || !hal::sd::photo_policy::isPhoto(name)) continue;
+      char path[272]; snprintf(path, sizeof(path), "/photos/%s", name);
+      static const char* const kOwnership[] = {"unavailable", "sent-here", "unowned", "mine", "declined", "foreign"};
+      const auto owner = services::gallery_receipt::classify(path, false);
+      Serial.printf("[photo-receipts] %s delivered=%u owner=%s\n", path,
+                    owner == services::gallery_receipt::Ownership::SentHere ? 1u : 0u, kOwnership[(int)owner]);
+      ++count;
+    }
+    hal::sd::closeDirectory(dir);
+    Serial.printf("[photo-receipts] end count=%d\n", count);
+    return;
+  }
+  if (strncmp(line, "media receipt ", 14) == 0) {
+    // Read-only: the receipt lines for one photo, video or recording.
+    // Bench buffers live in PSRAM: internal RAM blocks gate the upload worker and TLS.
+    constexpr size_t kTextBytes = 2048;
+    static char* text = static_cast<char*>(heap_caps_malloc(kTextBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (!text) { Serial.println("[media-receipt] error=memory"); return; }
+    const size_t n = services::gallery_receipt::readReceiptForDevelopment(line + 14, text, kTextBytes);
+    Serial.printf("[media-receipt] %s bytes=%u\n", line + 14, (unsigned)n);
+    size_t fileBytes = 0; uint32_t fileModified = 0;
+    const bool stat = hal::sd::fileInfo(line + 14, fileBytes, fileModified);
+    Serial.printf("[media-receipt] file stat=%u bytes=%u modified=%lu suppressed=%u\n", stat ? 1u : 0u,
+                  (unsigned)fileBytes, (unsigned long)fileModified,
+                  services::gallery_receipt::suppressed(line + 14) ? 1u : 0u);
+    for (char* p = text; n && *p;) {
+      char* end = strchr(p, '\n');
+      if (end) *end = '\0';
+      Serial.printf("[media-receipt] | %s\n", p);
+      if (!end) break;
+      p = end + 1;
+    }
+    Serial.println("[media-receipt] end");
+    return;
+  }
+  if (strncmp(line, "media read-errors ", 18) == 0) {
+    // Bench: the next N receipt reads fail like an SD/bus error (then discovery rescans).
+    const int n = atoi(line + 18);
+    services::gallery_receipt::injectReadErrorsForDevelopment(n);
+    services::photo_upload_backlog::changed();
+    Serial.printf("[media-read-errors] armed=%d\n", n);
+    return;
+  }
+  if (strncmp(line, "media foreign ", 14) == 0) {
+    // Bench staging: mark one file as captured by another account.
+    const bool ok = services::gallery_receipt::markForeignForDevelopment(line + 14);
+    if (ok) services::photo_upload_backlog::changed();
+    Serial.printf("[media-foreign] %s ok=%u\n", line + 14, ok ? 1u : 0u);
+    return;
+  }
+  if (strcmp(line, "media adoption offer") == 0) {
+    // Same call as Settings > Uploads > Search for unsynced photos.
+    services::notifyUserActivity();
+    Serial.printf("[media-adoption] settings-offer=%u\n", apps::media_adoption::offerFromSettings() ? 1u : 0u);
+    return;
+  }
+  if (strcmp(line, "media adoption") == 0) {
+    const auto a = services::photo_upload_backlog::adoption();
+    Serial.printf("[media-adoption] foreign=%lu declined=%lu scans=%lu pending=%u\n", (unsigned long)a.foreign,
+                  (unsigned long)a.declined, (unsigned long)a.scans,
+                  services::photo_upload_backlog::adoptionPending() ? 1u : 0u);
+    apps::media_adoption::printOfferGatesForDevelopment();
+    return;
+  }
+  if (strcmp(line, "screen capture") == 0) {
+    // Read-only: the 280x240 frame as composed in the canvas (RGB565 rows).
+    auto& canvas = hal::display::canvas();
+    static char* row = static_cast<char*>(heap_caps_malloc(280 * 4 + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));  // PSRAM, not internal RAM
+    if (!row) { Serial.println("[screen-capture] error=memory"); return; }
+    Serial.println("[screen-capture] w=280 h=240");
+    for (int y = 0; y < 240; ++y) {
+      for (int x = 0; x < 280; ++x) snprintf(row + x * 4, 5, "%04X", canvas.readPixel(x, y));
+      Serial.printf("SCRCAP %03d %s\n", y, row);
+    }
+    Serial.println("[screen-capture] end");
     return;
   }
   if (strcmp(line, "videos open") == 0) {
@@ -3999,6 +4254,90 @@ static void handleLine(char* line, uint32_t nowMs) {
   }
   if (strcmp(line, "camera 3mp") == 0) {
     (void)runCameraResolutionTest(FRAMESIZE_QXGA, 2048, 1536, "3MP");
+    return;
+  }
+  if (strncmp(line, "sync fixture ", 13) == 0) {
+    // Display-only: drives the status-bar sync glyph; no queue or network change.
+    unsigned count = 0, sent = 0, total = 0; char blocked[8] = {}, extra = 0;
+    const char* args = line + 13;
+    if (strcmp(args, "off") == 0) ui::SystemStatusBar::setSyncFixture(0, 0, 0, false);
+    else {
+      const int n = sscanf(args, "%u %u %u %7s %c", &count, &sent, &total, blocked, &extra);
+      // 1000 shows the "1k+" ceiling.
+      if ((n != 3 && n != 4) || !count || count > 1000 || (n == 4 && strcmp(blocked, "blocked"))) {
+        Serial.println("[sync-fixture] usage: sync fixture COUNT(1-1000) SENT TOTAL [blocked] | off"); return;
+      }
+      ui::SystemStatusBar::setSyncFixture(uint16_t(count), sent, total, n == 4);
+    }
+    NavHandler::instance().chrome().invalidate();
+    services::notifyUserActivity();
+    Serial.println("[sync-fixture] ok (expires in 120s)");
+    return;
+  }
+  if (strncmp(line, "sync rule", 9) == 0) {
+    // Display-only: feeds these inputs through the live appearance rule.
+    // "sync rule off" | "sync rule linked=1 wifi=1 pending=N active=N stalled=N failed=N progress=P"
+    const char* args = line + 9;
+    while (*args == ' ') ++args;
+    if (!strcmp(args, "off")) {
+      ui::SystemStatusBar::setSyncRuleFixture(false, true, true, 0, 0, 0, 0, 0xFF);
+    } else {
+      int linked = 1, wifi = 1, pending = 0, active = 0, stalled = 0, failed = 0, progress = 255;
+      for (const char* p = args; *p;) {
+        char key[12] = {}; int value = 0, used = 0;
+        if (sscanf(p, "%11[a-z]=%d%n", key, &value, &used) != 2) {
+          Serial.println("[sync-rule] usage: sync rule off | linked= wifi= pending= active= stalled= failed= progress=");
+          return;
+        }
+        if (!strcmp(key, "linked")) linked = value; else if (!strcmp(key, "wifi")) wifi = value;
+        else if (!strcmp(key, "pending")) pending = value; else if (!strcmp(key, "active")) active = value;
+        else if (!strcmp(key, "stalled")) stalled = value; else if (!strcmp(key, "failed")) failed = value;
+        else if (!strcmp(key, "progress")) progress = value;
+        else { Serial.printf("[sync-rule] unknown key %s\n", key); return; }
+        p += used; while (*p == ' ') ++p;
+      }
+      ui::SystemStatusBar::setSyncRuleFixture(true, linked != 0, wifi != 0, pending, active, stalled,
+                                              failed, uint8_t(progress < 0 || progress > 255 ? 255 : progress));
+    }
+    NavHandler::instance().chrome().invalidate();
+    services::notifyUserActivity();
+    Serial.println("[sync-rule] ok (expires in 120s)");
+    return;
+  }
+  if (strcmp(line, "sync capture") == 0) {
+    // Read-only: copy the next painted status strip (canvas or direct strip).
+    ui::SystemStatusBar::requestCapture();
+    NavHandler::instance().chrome().invalidate();
+    services::notifyUserActivity();
+    Serial.println("[sync-capture] requested");
+    return;
+  }
+  if (strcmp(line, "sync capture dump") == 0) {
+    const uint16_t* px = ui::SystemStatusBar::capturedStrip();
+    if (!px) { Serial.println("[sync-capture] none"); return; }
+    const auto& bar = NavHandler::instance().chrome();
+    const auto counts = services::uploads::readyQueue() ? services::uploads::readyQueue()->counts() : UploadQueue::Counts{};
+    Serial.printf("[sync-capture] w=280 h=%d count=%u direction=%u progress=%u wifi=%u linked=%u "
+                  "pending=%d active=%d stalled=%d failed=%d total=%d\n",
+                  kSystemStatusBarH, (unsigned)bar.displayedSyncCount(), (unsigned)bar.displayedSyncDirection(),
+                  (unsigned)bar.displayedSyncProgress(), hal::wifi::connected() ? 1u : 0u,
+                  services::uploads::accountLinked() ? 1u : 0u,
+                  counts.pending, counts.active, counts.stalled, counts.failed, counts.total);
+    static char* row = static_cast<char*>(heap_caps_malloc(280 * 4 + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));  // PSRAM, off the task stack
+    if (!row) { Serial.println("[sync-capture] error=memory"); return; }
+    for (int y = 0; y < kSystemStatusBarH; ++y) {
+      for (int x = 0; x < 280; ++x) snprintf(row + x * 4, 5, "%04X", px[y * 280 + x]);
+      Serial.printf("SYNCCAP %02d %s\n", y, row);
+    }
+    Serial.println("[sync-capture] end");
+    return;
+  }
+  if (strcmp(line, "sync progress status") == 0) {
+    const auto* queue = services::uploads::readyQueue();
+    const auto p = queue ? queue->itemProgress() : UploadQueue::ItemProgress{};
+    Serial.printf("[sync-progress] queue valid=%u sent=%lu total=%lu painted=%u\n", p.valid,
+                  (unsigned long)p.sent, (unsigned long)p.total,
+                  (unsigned)NavHandler::instance().chrome().displayedSyncProgress());
     return;
   }
   if (strncmp(line, "battery icon ", 13) == 0 || strncmp(line, "battery demo ", 13) == 0) {
@@ -4237,6 +4576,9 @@ static void readSerial(uint32_t nowMs) {
       if (!s_lineOverflow) {
         s_line[s_lineLen] = '\0';
         handleLine(s_line, nowMs);
+        // A host streaming commands back to back keeps this loop on ui_task; each
+        // one may touch the SD card. Feed per line so a probe cannot trip the 15 s TWDT.
+        core::watchdog::feed();
       }
       memset(s_line, 0, sizeof(s_line)); // Provisioning commands must not linger in the input buffer.
       s_lineLen = 0;

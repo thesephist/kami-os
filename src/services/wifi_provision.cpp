@@ -28,7 +28,7 @@ bool saveAndConnect(const Credentials& creds, bool keepApUp) {
   (void)core::secrets::setLastConnectedWifi(creds.ssid);
 
   if (creds.hasApiKey && creds.apiKey[0]) {
-    if (!core::secrets::setApiKey(creds.apiKey)) {
+    if (!core::secrets::linkAccountIfUnlinked(creds.apiKey)) {
       Serial.println("[wifi_provision] API key save failed");
     }
   }
@@ -79,6 +79,19 @@ bool forgetSaved(int index) {
   forgetPending=true;
   hal::wifi::requestCredentialsChanged();
   return true;
+}
+
+int forgetAll() {
+  service();
+  if (forgetPending || core::secrets::wifiNetworkCount() == 0) return 0;
+  if (forgetPause.acquire() != background_network::RadioPause::Result::Acquired)
+    return 0;
+  int removed = 0;
+  while (core::secrets::wifiNetworkCount() > 0 && core::secrets::removeWifiNetwork(0)) ++removed;
+  if (!removed) { forgetPause.release(); return 0; }
+  forgetPending=true;
+  hal::wifi::requestCredentialsChanged();
+  return removed;
 }
 
 } }

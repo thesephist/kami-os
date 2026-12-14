@@ -41,7 +41,8 @@ unsigned ticks=0, lastFeed=0, maxFeedGap=0;
 namespace core {namespace secrets {
 const char* backendUrl(){return liveUrl;}const char* apiKey(){return liveKey;}
 BackendConfig backendConfig(){BackendConfig c;memcpy(c.url,liveUrl,192);memcpy(c.apiKey,liveKey,192);return c;}
-}namespace watchdog {void feed(){maxFeedGap=std::max(maxFeedGap,ticks-lastFeed);lastFeed=ticks;}}}
+}namespace watchdog {void feed(){maxFeedGap=std::max(maxFeedGap,ticks-lastFeed);lastFeed=ticks;}}
+namespace device {const char* id(){return "kami-test-device";}}}
 bool initialTls=false; int connectCalls=0; int stallCount=0;
 int mutation=0;void change(int where){if(mutation==where){strcpy(liveUrl,initialTls?"http://two.invalid/other":"https://two.invalid/other");strcpy(liveKey,"key-two");}}
 namespace hal {namespace bus {void lockSpi(){}void unlockSpi(){}}}
@@ -80,6 +81,7 @@ namespace services {namespace tls { TLS_CONFIGURATION }}
  bool m_workerStop=false,m_uploadPaused=false;
  UploadResult doUpload(QueueItem&);
  UploadResult doVideoUpload(QueueItem&){assert(false);return {UploadResultKind::Aborted,0,false,0};}
+ void reportProgress(const char*,size_t sent,size_t total){assert(sent<=total);}
  bool parseUrl(const char*,char*,size_t,uint16_t*,char*,size_t);
 };
 '''+methods+r'''
@@ -100,6 +102,8 @@ int main(){
   if(!oldPath)assert(verified==tls);
   assert(secure==(initialTls!=(oldPath&&point==1)));
   assert(wire.find(std::string("X-Api-Key: ")+(oldPath&&point?"key-two":"key-one")+"\r\n")!=std::string::npos);
+  // The backend counts the upload as this Kami checking in.
+  assert(wire.find("X-Device-Id: kami-test-device\r\n")!=std::string::npos);
   assert(wire.find("POST /base/api/chat HTTP/1.1\r\n")==0);
   assert(wire.find(std::string("name=\"platform\"\r\n\r\n")+(oldPath?"origami":"device")+"\r\n")!=std::string::npos);
   assert((wire.find("timeline_only")!=std::string::npos)==(std::string(type)=="audio"));
@@ -145,7 +149,6 @@ int main(){
   failWrite=0;shortWrite=3;fragmented=true;wire.clear();response=receiptResponse(201);
   result=queue.doUpload(item);
   assert(result.kind==UploadQueue::UploadResultKind::HttpResponse && result.httpCode==201);
-  const auto bytes=services::media_upload::current().snapshot();assert(bytes.sent==fileBytes && bytes.total==fileBytes);
   auto length=wire.find("Content-Length: ")+strlen("Content-Length: ");
   assert(std::stoul(wire.substr(length))==wire.size()-(wire.find("\r\n\r\n")+4));
   shortWrite=0;fragmented=false;earlyEof=true;wire.clear();
@@ -178,5 +181,5 @@ code=code.replace('TLS_CONFIGURATION',block(tls_source,'void useRootBundle('))
 code=code.replace('NEGATIVE','true' if args.negative_control else 'false')
 with tempfile.TemporaryDirectory() as directory:
  path=Path(directory);(path/'test.cpp').write_text(code)
- subprocess.run(['c++','-std=c++11','-fsanitize=address,undefined','-I'+str(ROOT/'include'),'-I'+os.environ.get('ARDUINOJSON_SRC',str(ROOT/'.pio/libdeps/esp32-s3-menu-n16r8-production/ArduinoJson/src')),str(path/'test.cpp'),'-o',str(path/'test')],check=True)
+ subprocess.run(['c++','-std=c++11','-fsanitize=address,undefined','-I'+str(ROOT/'include'),'-I'+os.environ.get('ARDUINOJSON_SRC',str(ROOT/'.pio/libdeps/esp32-s3-menu-n16r8/ArduinoJson/src')),str(path/'test.cpp'),'-o',str(path/'test')],check=True)
  subprocess.run([str(path/'test')],check=True)

@@ -77,6 +77,12 @@ void markDirty(int y, int h);
 void markDirtyRect(int x, int y, int w, int h);
 /** Mark entire canvas dirty. */
 void markAllDirty();
+/** Dirty tracking is kept in bands of this many rows (UI task). */
+constexpr int kDirtyBandHeight = 8;
+/** True when band `band` (rows band*8 ..) is dirty for the next flush; left/right
+ * receive its dirty column extent [left,right). Lets an overlay restore only what
+ * the view beneath it repainted this frame. */
+bool dirtyBand(int band, int& left, int& right);
 
 /**
  * Transpose dirty rectangles from landscape to portrait, acquire SPI, wait for
@@ -109,6 +115,11 @@ uint32_t teEdgeCount();
 
 void setEnabled(bool on);
 void setBacklight(bool on);
+/** UI task, with no flush in progress. Puts the ST7789 into sleep-in (display
+ *  off, oscillator and charge pumps stopped, GRAM kept) or brings it back.
+ *  Idempotent. Enforces the controller's 120 ms SLPIN/SLPOUT spacing by
+ *  blocking, and takes the SPI lock for the commands. Backlight is separate. */
+void setPanelSleep(bool asleep);
 /**
  * Soft-start the backlight: PWM duty 0->100% over durationMs, then hand the pin
  * back to plain digital HIGH (so setBacklight()/sleep paths stay digital). Used
@@ -157,7 +168,8 @@ bool drawJpegFileScaled(const char* path,
                         int32_t maxW, int32_t maxH, ImageFit fit=ImageFit::Contain);
 
 // Same fitting/composition as files; borrows JPEG bytes synchronously on UI task.
-bool drawJpegBufferScaled(const uint8_t* data,size_t bytes,int32_t dstX,int32_t dstY,int32_t maxW,int32_t maxH);
+bool drawJpegBufferScaled(const uint8_t* data,size_t bytes,int32_t dstX,int32_t dstY,int32_t maxW,int32_t maxH,
+                          ImageFit fit=ImageFit::Contain);
 
 // ---------------------------------------------------------------------------
 // Direct-draw SPI mutex bracket
