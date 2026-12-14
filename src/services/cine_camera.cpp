@@ -2,6 +2,7 @@
 #include "services/photo_storage.h"
 #include "services/gallery_receipt.h"
 #include "hal/hal_sd.h"
+#include "hal/hal_tasks.h"
 #include "core/watchdog.h"
 #include "core/cine_shutter.h"
 #include "core/cine_frame.h"
@@ -9,6 +10,7 @@
 #include "core/cine_exif.h"
 #include "core/device_id.h"
 #include <Arduino.h>
+#include <atomic>
 #include <esp_camera.h>
 #include <esp_heap_caps.h>
 #include <esp_timer.h>
@@ -184,27 +186,6 @@ void Session::adjustShutter(int delta) {
     return;
   configureExposure(ExposureMode::Manual, core::cine::shutterSpeedsUs[next], shutter_.gainQ4);
 }
-bool Session::capture(void (*onFrameReady)(), bool enqueueUpload) {
-  status_.saved = status_.queued = false;
-  if (!status_.open)
-    return false;
-  const uint64_t started = esp_timer_get_time();
-  if (!shutter_.valid || started < shutterReadyUs_) {
-    snprintf(status_.message, sizeof(status_.message),
-             shutter_.valid ? "Updating shutter; wait for preview"
-                            : "Reopen camera for shutter control");
-    return false;
-  }
-  const auto settings = captureSettings();
-  if (!switchStillSize(true, settings))
-    return false;
-  const bool saved = saveStill(onFrameReady, enqueueUpload);
-  if (!switchStillSize(false, settings))
-    return false;
-  status_.saved = saved;
-  return saved;
-}
-
 bool Session::switchStillSize(bool fullResolution, const hal::camera::CineIspRequest& settings) {
   autoFrameVts_ = 0;
   if (camera_.setStillPreviewSize(fullResolution) && restoreSettings(settings))
@@ -214,11 +195,51 @@ bool Session::switchStillSize(bool fullResolution, const hal::camera::CineIspReq
   return false;
 }
 
-bool Session::saveStill(void (*onFrameReady)(), bool enqueueUpload) {
+namespace {
+void waitForWrite(const std::atomic<bool>& complete) {
+  while (!complete.load()) {
+    core::watchdog::feed();
+    delay(1);
+  }
+}
+
+// The UI owns the frame until jpegDone and the remaining inputs until done.
+// The worker never touches the sensor or mutable session state.
+struct StillWrite {
+  const photos::Target& target;
+  const hal::camera::CameraFrame& frame;
+  hal::sd::FilePart exif;
+  const char* metadataPath;
+  hal::sd::FilePart sidecar;
+  bool saved = false, metadataOk = false;
+  std::atomic<bool> jpegDone{false}, done{false};
+
+  StillWrite(const photos::Target& t, const hal::camera::CameraFrame& f,
+             hal::sd::FilePart app1, const char* path, hal::sd::FilePart json)
+      : target(t), frame(f), exif(app1), metadataPath(path), sidecar(json) {}
+
+  void write() {
+    saved = photos::write(target, frame.buf, frame.len, exif.data, exif.length);
+    jpegDone.store(true);
+    if (saved) {
+      (void)gallery_receipt::recordOwnerAtCapture(target.path);
+      metadataOk = sidecar.length && hal::sd::writePhotoFile(metadataPath, &sidecar, 1, false);
+    }
+    done.store(true);
+  }
+
+  static void run(void* context) {
+    static_cast<StillWrite*>(context)->write();
+    hal::tasks::recordCurrentStack(hal::tasks::Id::PhotoWrite);
+    hal::tasks::deleteCurrent(hal::tasks::Id::PhotoWrite);
+  }
+};
+}
+
+bool Session::acquireStill(photos::Target& target, hal::camera::CameraFrame& frame, bool enqueueUpload) {
   const uint64_t started = esp_timer_get_time();
-  status_.saved = false;
   status_.photoPath[0] = status_.metadataPath[0] = 0;
-  auto target = photos::prepare();
+  target = photos::prepare();
   if (!target.valid()) {
     snprintf(status_.message, sizeof(status_.message), "Could not create photo");
     return false;
@@ -228,7 +249,6 @@ bool Session::saveStill(void (*onFrameReady)(), bool enqueueUpload) {
     return false;
   }
   status_.sequence = target.sequence;
-  hal::camera::CameraFrame frame{};
   bool acquired = false;
   for (unsigned i = 0; i < 12; ++i) {
     core::watchdog::feed();
@@ -249,23 +269,36 @@ bool Session::saveStill(void (*onFrameReady)(), bool enqueueUpload) {
   }
   photos::markCaptured(target);
   status_.capturedAtUnix = target.capturedAtUnix;
+  return true;
+}
+bool Session::capture(const CaptureFeedback& feedback, bool enqueueUpload) {
+  status_.saved = status_.queued = false;
+  if (!status_.open)
+    return false;
+  const uint64_t started = esp_timer_get_time();
+  if (!shutter_.valid || started < shutterReadyUs_) {
+    snprintf(status_.message, sizeof(status_.message),
+             shutter_.valid ? "Updating shutter; wait for preview"
+                            : "Reopen camera for shutter control");
+    return false;
+  }
+  const auto settings = captureSettings();
+  if (!switchStillSize(true, settings))
+    return false;
+  photos::Target target;
+  hal::camera::CameraFrame frame{};
+  if (!acquireStill(target, frame, enqueueUpload)) {
+    switchStillSize(false, settings);
+    return false;
+  }
   const bool sampleValid = autoExposure() ? refreshExposure() : shutter_.valid;
   const auto exposure = sampleValid ? shutter_ : hal::camera::ShutterInfo{};
-  if (onFrameReady) onFrameReady();
+  if (feedback.frameReady) feedback.frameReady();
   uint8_t exif[core::cine::exifCapacity];
   const core::cine::ExifInfo exifInfo{core::device::firmwareVersion(), colorName(colorMode_),
       exposure.valid ? exposure.actualUs : 0, uint16_t(frame.width), uint16_t(frame.height),
       autoExposure(), target.capturedAtUnix};
   const size_t exifBytes = core::cine::buildExif(exif, sizeof(exif), exifInfo);
-  const bool ok =
-      frame.format == PIXFORMAT_JPEG &&
-      core::cine::validJpeg(frame.buf, frame.len, frame.width, frame.height, 2048, 1536) &&
-      photos::write(target, frame.buf, frame.len, exif, exifBytes);
-  camera_.returnFrame();
-  status_.saved = ok;
-  // Persist the upload request only after the JPEG is saved and the sensor
-  // frame is returned. The camera reservation defers network work until exit.
-  status_.queued = ok && enqueueUpload && photos::enqueue(target);
   snprintf(status_.photoPath, sizeof(status_.photoPath), "%s", target.path);
   snprintf(status_.metadataPath, sizeof(status_.metadataPath), "/cine/SHOT_%05lu.json",
            (unsigned long)status_.sequence);
@@ -279,8 +312,8 @@ bool Session::saveStill(void (*onFrameReady)(), bool enqueueUpload) {
                          "\"shutter\":{\"sample_valid\":%s,\"sample_source\":\"%s\","
                          "\"automatic\":%s,\"ae_level\":%s,\"manual\":%s,"
                          "\"requested_us\":%lu,\"actual_us\":%lu,\"integration_ticks_q4\":%lu,"
-                         "\"gain_q4\":%u,\"hts\":%u,\"vts\":%u,\"clock_hz\":%lu},\"saved\":%s}",
-                         unsigned(core::cine::jpegQuantizationScale), ok && exifBytes ? "true" : "false", unsigned(colorMode_),
+                         "\"gain_q4\":%u,\"hts\":%u,\"vts\":%u,\"clock_hz\":%lu},\"saved\":true}",
+                         unsigned(core::cine::jpegQuantizationScale), exifBytes ? "true" : "false", unsigned(colorMode_),
                          colorName(colorMode_), colorMode_ == ColorMode::Mono
                              ? "sRGB + classic silver" : "sRGB approximation",
                          sampleValid ? "true" : "false",
@@ -291,13 +324,33 @@ bool Session::saveStill(void (*onFrameReady)(), bool enqueueUpload) {
                          exposure.valid && exposure.manual ? "true" : "false",
                          (unsigned long)exposure.requestedUs, (unsigned long)exposure.actualUs,
                          (unsigned long)exposure.ticks, exposure.gainQ4, exposure.hts, exposure.vts,
-                         (unsigned long)exposure.clockHz, ok ? "true" : "false");
-  const bool metadataOk =
-      n > 0 && size_t(n) < sizeof(metadata) &&
-      hal::sd::writeFile(status_.metadataPath, reinterpret_cast<const uint8_t *>(metadata), n);
+                         (unsigned long)exposure.clockHz);
+  const hal::sd::FilePart sidecar{reinterpret_cast<const uint8_t*>(metadata),
+                                  n > 0 && size_t(n) < sizeof(metadata) ? size_t(n) : 0};
+  StillWrite job{target, frame, {exif, exifBytes}, status_.metadataPath, sidecar};
+  const bool async = feedback.duringWrite &&
+      hal::tasks::spawn(hal::tasks::Id::PhotoWrite, StillWrite::run, &job);
+  if (feedback.duringWrite) feedback.duringWrite();
+  if (!async) job.write();
+
+  // Restore preview during the remaining SD work. Always join the writer,
+  // even if the sensor fails to restart. Queue admission stays on the UI task.
+  waitForWrite(job.jpegDone);
+  camera_.returnFrame();
+  const bool restored = switchStillSize(false, settings);
+  waitForWrite(job.done);
+  const bool ok = job.saved;
+  status_.saved = ok;
+  status_.queued = ok && enqueueUpload && photos::enqueueCapture(target);
+  if (!restored) return false;
+  // A successful return means an immediate second tap can pass the same guard.
+  while (ok && uint64_t(esp_timer_get_time()) < shutterReadyUs_) {
+    core::watchdog::feed();
+    delay(1);
+  }
   snprintf(status_.message, sizeof(status_.message),
            ok ? (enqueueUpload && !status_.queued ? "Photo saved; not queued. Retry in Photos"
-                 : metadataOk && exifBytes ? "Photo saved" : "Photo saved; metadata failed")
+                 : job.metadataOk && exifBytes ? "Photo saved" : "Photo saved; metadata failed")
               : "Save failed; partial files retained");
   return ok;
 }

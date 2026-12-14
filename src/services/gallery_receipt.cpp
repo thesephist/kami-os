@@ -293,6 +293,9 @@ static bool claimWhen(const char* path, bool onlyUnowned) {
   if (load(receipt, r) == Load::Error) return false;
   if (onlyUnowned && r.hasOwner && r.owner[0]) { RECEIPT_TRACE("[receipt] auto-claim refused (owned) %s\n", path); return false; }
   if (onlyUnowned) RECEIPT_TRACE("[receipt] auto-claim %s\n", path);
+  // A fresh capture already persisted this exact owner. Preserve conversions
+  // and any consent update for previously declined media.
+  if (!r.v1 && r.hasOwner && !r.declinedCount && !strcmp(r.owner, preferred(t))) return true;
   r.hasOwner = true;
   strcpy(r.owner, preferred(t));
   removeDeclined(r, t);

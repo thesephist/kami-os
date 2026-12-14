@@ -124,17 +124,28 @@ void paintOpening() {
   draw(hal::display::canvas());
   hal::display::flush();
 }
+// Update the existing caption immediately, without rerendering the preview.
+void photoCaption(const char* label, int width) {
+  auto& canvas = hal::display::canvas();
+  canvas.fillRoundRect(52, 197, width, 18, 6, 0);
+  ui::pixel_text::text(canvas, label, 56, 202, 1, 0xffff);
+  hal::display::markDirtyRect(52, 197, width, 18);
+  hal::display::flush();
+}
+
 void advanceShutter() {
   const uint32_t paintStarted = micros();
+  const uint32_t now = millis();
+  const bool expired = uint32_t(now - transitionAt) >= 140u;
+  // Discard a stale fade frame if the card held the bus past the pulse.
+  if (transitionPulse && expired) transitionFlushPending = false;
   if (transitionFlushPending) {
     // Rendering plus transfer can exceed the audio DMA window. Refill PCM
     // between those phases, using the display's existing canvas/scratch.
-    hal::display::flush();
-    transitionFlushPending = false;
+    // The SD worker shares this bus. A blocking wait here can starve I2S.
+    transitionFlushPending = !hal::display::tryFlush();
   } else {
     if (!transitionPulse) return;
-    const uint32_t now = millis();
-    const bool expired = uint32_t(now - transitionAt) >= 140u;
     if (!expired && uint32_t(now - transitionPaintAt) < 28u) return;
     transitionPulse = !expired;
     transitionPaintAt = now;
@@ -145,7 +156,7 @@ void advanceShutter() {
   const uint32_t paintedUs = micros() - paintStarted;
   if (paintedUs > transitionPaintMaxUs) transitionPaintMaxUs = paintedUs;
 }
-void presentCue(const sfx::PcmClip& cue, const char* label) {
+void startCue() {
   transitionPulse = true;
   transitionFlushPending = false;
   transitionAt = transitionPaintAt = millis();
@@ -153,23 +164,38 @@ void presentCue(const sfx::PcmClip& cue, const char* label) {
   invalidate();
   draw(hal::display::canvas());
   hal::display::flush();
+}
+void finishCue(const sfx::PcmClip& cue, const char* label) {
   const uint32_t shown = micros();
   const bool played = sfx::playAndRelease(cue, advanceShutter);
   // Muted, busy or failed audio still gets the same short visual feedback.
-  // Always remove the overlay before synchronous storage/sensor work begins.
-  while (transitionPulse || transitionFlushPending) {
+  while (transitionPulse) {
     advanceShutter();
-    if (transitionPulse && !transitionFlushPending) delay(1);
+    if (transitionPulse) delay(1);
+  }
+  // Once PCM is drained we can wait for SPI. Queue one transfer instead of
+  // repeatedly rotating a full frame while the SD writer holds the bus.
+  if (transitionFlushPending) {
+    hal::display::flush();
+    transitionFlushPending = false;
   }
   Serial.printf("[camera-sfx] %s visual_us=%lu played=%u fade_ms=%lu paint_us=%lu\n", label,
                 (unsigned long)shown, played, (unsigned long)(transitionPaintAt - transitionAt), (unsigned long)transitionPaintMaxUs);
 }
+void presentCue(const sfx::PcmClip& cue, const char* label) {
+  startCue();
+  finishCue(cue, label);
+}
 void photoFeedback() {
-  // The sensor frame is already secured: vibration cannot disturb this exposure.
-  // Use the scroll tick as the initial photo feel, independent of audio volume.
+  feedbackStage = 3;
+  feedbackAt = millis();
+  startCue();
+  // Align the motor and sound with completion of the full-screen flash.
   if (services::vibration::hapticsEnabled())
     services::vibration::playEffect(core::haptic::catalog::scroll);
-  presentCue(sfx::kCameraShutter, "photo");
+}
+void photoSound() {
+  finishCue(sfx::kCameraShutter, "photo");
 }
 void activate() {
   lastCameraActivityAt = millis();
@@ -216,12 +242,20 @@ void snap() {
   // cue after this synchronous operation, including when capture fails.
   services::vibration::suppressInputFeedback();
   // Secure the exposure before presenting the synchronized shutter feedback.
-  const bool saved = session.capture(photoFeedback, !tutorialCapture);
+  photoCaption("CAPTURE", 134);
+  const bool saved = session.capture({photoFeedback, photoSound}, !tutorialCapture);
+  const auto& result = session.status();
   lastCameraActivityAt = millis();
-  Serial.printf("[camera-photo] saved=%u queued=%u path=%s\n", saved, session.status().queued, session.status().photoPath);
-  if (!saved) Serial.printf("[camera-error] capture: %s\n", session.status().message);
+  Serial.printf("[camera-photo] saved=%u queued=%u path=%s\n", saved, result.queued, result.photoPath);
+  if (!saved) Serial.printf("[camera-error] capture: %s\n", result.message);
+  if (!result.open) {
+    // A preview restart failure does not undo a committed JPEG.
+    current = View::Error;
+    errorShownAt = millis();
+    invalidate();
+    return;
+  }
   if (saved && tutorialCapture) {
-    const auto& result = session.status();
     tutorialPhoto.sequence = result.sequence;
     tutorialPhoto.capturedAtUnix = result.capturedAtUnix;
     snprintf(tutorialPhoto.path, sizeof(tutorialPhoto.path), "%s", result.photoPath);
@@ -229,8 +263,14 @@ void snap() {
     NavHandler::instance().pop(); // Exit releases hardware before tutorial resumes.
     return;
   }
-  feedbackStage = saved ? (session.status().queued ? 5 : 8) : 6;
+  feedbackStage = saved ? (result.queued ? 5 : 8) : 6;
   feedbackAt = millis();
+  if (saved && result.queued) {
+    photoCaption("SAVED", 44);
+    // The caption is already on screen. Let input run before decoding again.
+    lastPreview = millis();
+    return;
+  }
   invalidate();
   draw(hal::display::canvas());
   hal::display::flush();
@@ -273,7 +313,7 @@ bool beginVideo() {
   invalidate();
   return clipActive;
 }
-void tick(uint32_t) {
+void tick(uint32_t loopStartedAt) {
   const uint32_t now = millis();
   if (clipActive) {
     if (!recorder.busy()) {
@@ -338,7 +378,7 @@ void tick(uint32_t) {
     }
     lastPreview = millis();
     invalidate();
-  } else if (current == View::Preview && uint32_t(now - lastPreview) >= 1u) {
+  } else if (current == View::Preview && int32_t(loopStartedAt - lastPreview) > 0) {
     const uint32_t at = micros();
     if (session.preview(previewShouldAbort)) {
       previewDecodeUs = micros()-at; freshPreview = true; invalidate();
@@ -412,6 +452,7 @@ void build(ui::scene::Scene &view, int16_t w, int16_t h) {
     if (feedbackStage)
       view.addLabel("cine.feedback", {52, 196, 180, 20},
                     feedbackStage == 1   ? "CAPTURE"
+                    : feedbackStage == 3 ? "SAVING"
                     : feedbackStage == 7 ? "VIDEO SAVED"
                     : feedbackStage == 5 ? "PHOTO SAVED"
                     : feedbackStage == 8 ? "SAVED / NOT QUEUED"
@@ -571,6 +612,12 @@ void shutterInput(hal::input::InputEvent e) {
     shutterHeld = current == View::Preview;
     cancelTap = false;
     shutterPressedAt = millis();
+    // Light the shutter icon immediately. Release still decides photo vs hold.
+    if (shutterHeld) {
+      hal::display::canvas().fillCircle(249, 22, 4, 0xf945);
+      hal::display::markDirtyRect(245, 18, 9, 9);
+      hal::display::flush();
+    }
   } else if (e.type == ET::ButtonB_Release) {
     shutterHeld = false;
   } else if (shutterHeld && (e.type == ET::ButtonA_Press || e.type == ET::ButtonC_Press)) {

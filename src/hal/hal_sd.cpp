@@ -226,6 +226,43 @@ PathState pathState(const char* path, size_t* bytes) {
   return error == ENOENT || error == ENOTDIR ? PathState::Absent : PathState::Error;
 }
 
+bool writePhotoFile(const char* path, const FilePart* parts, size_t count, bool exclusive) {
+  if (!s_mounted || !path || path[0] != '/' || !parts || !count) return false;
+  char fullPath[sizeof(kMountPath) + 272];
+  const int n = snprintf(fullPath, sizeof(fullPath), "%s%s", kMountPath, path);
+  if (n < 0 || size_t(n) >= sizeof(fullPath)) return false;
+  size_t total = 0;
+  for (size_t i = 0; i < count; ++i) {
+    if ((!parts[i].data && parts[i].length) || parts[i].length > SIZE_MAX - total) return false;
+    total += parts[i].length;
+  }
+  if (!total || !hal::bus::lockSpi()) return false;
+  // Go directly to FatFS through VFS. Arduino File does extra directory
+  // lookups and hides late sync/close errors. No stdio buffering here.
+  const int fd = ::open(fullPath, O_WRONLY | O_CREAT | (exclusive ? O_EXCL : O_TRUNC), 0666);
+  hal::bus::unlockSpi();
+  if (fd < 0) return false;
+  bool ok = true;
+  for (size_t i = 0; ok && i < count; ++i) {
+    const auto& part = parts[i];
+    for (size_t offset = 0; offset < part.length;) {
+      const size_t left = part.length - offset;
+      const size_t chunk = left > 8192 ? 8192 : left;
+      hal::bus::lockSpi();
+      const ssize_t written = ::write(fd, part.data + offset, chunk);
+      hal::bus::unlockSpi();
+      if (written != ssize_t(chunk)) { ok = false; break; }
+      offset += chunk;
+    }
+  }
+  hal::bus::lockSpi();
+  if (::fsync(fd) != 0) ok = false;
+  if (::close(fd) != 0) ok = false;
+  if (!ok && exclusive) ::unlink(fullPath); // Only our own newly-created JPEG.
+  hal::bus::unlockSpi();
+  return ok;
+}
+
 bool writeFileParts(const char* path, const FilePart* parts, size_t count) {
   if (!s_mounted || !path || !parts || !count) return false;
   // Validate the entire request before creating/truncating a destination.

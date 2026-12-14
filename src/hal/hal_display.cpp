@@ -308,19 +308,19 @@ void setFlushService(void (*service)()) { s_flushService=service; }
 static void (*s_flushObserver)(uint32_t,int,int)=nullptr;
 void setFlushObserver(void (*observer)(uint32_t,int,int)){s_flushObserver=observer;}
 
-void flush() {
-  if (!s_canvasReady) return;
+static bool flushCanvas(TickType_t wait) {
+  if (!s_canvasReady) return true;
   // No-op when canvas redirect is off — an app (e.g. MP3 now-playing) is
   // drawing direct to hardware. Pushing the stale canvas would clobber it
   // and waste SPI traffic that the app needs for SD reads.
-  if (!s_canvasRedirect) return;
-  if (s_dirty.bits == 0) return;
+  if (!s_canvasRedirect) return true;
+  if (s_dirty.bits == 0) return true;
 
   uint32_t t0 = micros();
   if (s_flushService) s_flushService();
 
   const uint16_t* src = (const uint16_t*)s_canvas.getPointer();
-  if (!src) return;
+  if (!src) return true;
 
   // Pack each dirty rectangle into the existing rotation scratch. The windows
   // occupy disjoint row bands and therefore never exceed one full frame.
@@ -349,13 +349,13 @@ void flush() {
     waitForVSync();
     s_flushService();
   }
-  hal::bus::lockSpi();
+  if (!hal::bus::lockSpi(wait)) return false;
   // Mode may have changed on Core 0 after the early redirect check but before
   // this task acquired SPI. Never push a stale canvas over a direct-rendering
   // app (Music/Camera), and leave the dirty bits for the eventual mode exit.
   if (!s_canvasRedirect) {
     hal::bus::unlockSpi();
-    return;
+    return true;
   }
   if (!s_flushService) waitForVSync();
   const uint32_t transferStartedUs = micros();
@@ -396,7 +396,11 @@ void flush() {
   }
   s_lastFlushTimeUs = t0;
   if(s_flushObserver)s_flushObserver(completedMs,cyMin,cyMax);
+  return true;
 }
+
+void flush() { (void)flushCanvas(portMAX_DELAY); }
+bool tryFlush() { return flushCanvas(0); }
 
 FlushStats flushStats() { return s_flushStats; }
 uint32_t lastFlushUs() { return s_lastFlushUs; }

@@ -97,6 +97,10 @@ int main(){
  assert(progress==17&&ends==1&&!tx&&finishes==1);
  assert(output.size()==clip.frames*2+3*1024);
  for(size_t i=clip.frames*2;i<output.size();++i)assert(output[i]==0);
+ const auto configured=codecGen;
+ assert(sfx::playAndRelease(clip)&&!tx&&ends==2&&codecGen==configured);
+ ++codecGen; // e.g. switched to microphone mode and back
+ assert(sfx::playAndRelease(clip)&&!tx&&ends==3&&codecGen==configured+2);
  reset();tx=true;assert(!sfx::playAndRelease(clip)&&!ends&&!writes); // foreign TX preserved
  reset();mic=true;assert(!sfx::playAndRelease(clip)&&!ends&&!writes);
  reset();assert(sfx::play(clip));gain=0;assert(sfx::playAndRelease(clip)&&ends==1&&!tx);

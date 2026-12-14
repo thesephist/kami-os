@@ -40,10 +40,21 @@ void suppressInputFeedback(){inputFeedbackSuppressed=true;}
 bool hapticsEnabled(){return hapticsOn;}
 bool playEffect(const core::haptic::Effect&){trace+="haptic;";return hapticOk;}
 }}
-struct TFT_eSprite{};
+int pressMarks=0;
+struct TFT_eSprite{
+ void fillCircle(int,int,int,int){++pressMarks;}
+ void fillRoundRect(int,int,int,int,int,int){}
+};
+namespace ui {namespace pixel_text {
+void text(TFT_eSprite&,const char* text,int,int,int,int){trace+=std::string(text)+";";}
+}}
 namespace hal {namespace display {
 TFT_eSprite& canvas(){static TFT_eSprite c;return c;}
-extern bool paintRecorded;void flush(){if(paintRecorded)trace+="flush;";}
+bool iconOnly=false;
+void markDirtyRect(int x,int,int,int){iconOnly=x==245;}
+extern bool paintRecorded;void flush(){if(iconOnly){iconOnly=false;return;}if(paintRecorded)trace+="flush;";}
+bool spiBusy=false;
+bool tryFlush(){if(spiBusy)return false;flush();return true;}
 } namespace input {
 enum class EventType{ButtonB_Press,ButtonB_Release,ButtonB_Tap,ButtonA_Press,ButtonC_Press,Other};
 struct InputEvent{EventType type;};bool a=false,b=false,c=false;
@@ -51,7 +62,9 @@ bool buttonADown(){return a;}bool buttonBDown(){return b;}bool buttonCDown(){ret
 }namespace camera{struct CineIspRequest{int color=3;};}}
 struct {template<class... T>void printf(const char*,T...){} void println(const char*){} }Serial;
 namespace sfx{using PcmClip=int;const int kCameraShutter=0,kRecordingStart=1,kRecordingStop=2;
-bool playAndRelease(int cue,void(*progress)()){assert(trace.size()>=6&&trace.substr(trace.size()-6)=="flush;");
+bool playAndRelease(int cue,void(*progress)()){
+ const std::string expected=cue==kCameraShutter&&hapticsOn?"flush;haptic;":"flush;";
+ assert(trace.size()>=expected.size()&&trace.substr(trace.size()-expected.size())==expected);
 trace+=cue==0?"photo;":cue==1?"start;":"stop;";if(soundOk)for(int i=0;i<8;++i){clockMs+=23;progress();}return soundOk;}}
 namespace services {namespace camera {
 enum class CaptureResolution{Vga,Hd};
@@ -72,18 +85,25 @@ namespace uploads{bool ensureInit(){return true;}struct Queue{void enqueueVideo(
 }
 services::camera::VideoRecording recorder;
 struct {services::camera::CaptureResolution capture=services::camera::CaptureResolution::Vga;}cameraSettings;
+struct Feedback {void (*frame)();void (*sound)();};
+bool writeOk=true;
 struct Session{
  enum class Preparation{Ready,Pending,Failed};Preparation preparation=Preparation::Ready;
  Preparation prepareOpen(){return preparation;}
- struct Status{bool queued=false;unsigned sequence=5,capturedAtUnix=42;char photoPath[64]="/photo.jpg";const char* message="";}s;
+ struct Status{bool open=true,queued=false;unsigned sequence=5,capturedAtUnix=42;char photoPath[64]="/photo.jpg";const char* message="";}s;
  hal::camera::CineIspRequest captureSettings(){return{};}
  bool beginClip(services::camera::VideoRecording& r,bool hd,bool mic){trace+="acquire;";lastHd=hd;lastMic=mic;r.active=startOk;return startOk;}
  bool lastHd=false,lastMic=false;
- bool capture(void(*feedback)(),bool enqueue){s.queued=false;trace+="expose;";if(!captureOk)return false;feedback();trace+="write;";s.queued=enqueue&&queueOk;return true;}
+ bool capture(Feedback feedback,bool enqueue){
+  s.queued=false;trace+="expose;";if(!captureOk)return false;
+  feedback.frame();feedback.sound();
+  trace+="write;";if(!writeOk)return false;
+  trace+="restore;metadata;";s.queued=enqueue&&queueOk;if(enqueue)trace+="queue;";return true;
+ }
  const Status& status(){return s;}bool open(void(*)()=nullptr){trace+="open;";return true;}
  bool restoreSettings(hal::camera::CineIspRequest){trace+="restore;";return true;}
  bool previewClip(services::camera::VideoRecording&){return false;}
- bool preview(bool(*)(void*)){return false;}void close(){trace+="sensor-close;";}
+ bool preview(bool(*)(void*)){trace+="preview;";return false;}void close(){trace+="sensor-close;";}
 }session;
 namespace cine {using Session=::Session;}
 enum class View{Menu,Opening,Preview,Error};View current=View::Preview;
@@ -108,8 +128,9 @@ bool previewShouldAbort(void*){return false;}
 void paintOpening(){}
 struct NavHandler{static NavHandler& instance(){static NavHandler n;return n;}void pop(){session.close();trace+="pop;";}void popToRoot(){trace+="home;";}};
 '''
-for sig in ['void advanceShutter()', 'void presentCue(', 'void photoFeedback()', 'void snap()', 'bool finishClip()',
-            'void restoreStill(', 'bool beginVideo()', 'void tick(uint32_t)']:
+for sig in ['void photoCaption(', 'void advanceShutter()', 'void startCue()',
+            'void finishCue(', 'void presentCue(', 'void photoFeedback()', 'void photoSound(', 'void snap()', 'bool finishClip()',
+            'void restoreStill(', 'bool beginVideo()', 'void tick(uint32_t']:
     code += function(sig) + '\n'
 code += r'''
 void input(hal::input::InputEvent e){if(e.type==hal::input::EventType::ButtonB_Tap)snap();}
@@ -117,7 +138,7 @@ void input(hal::input::InputEvent e){if(e.type==hal::input::EventType::ButtonB_T
 void reset(){trace.clear();clockMs=100;current=View::Preview;clipActive=stopping=shutterHeld=cancelTap=tutorialCapture=false;
  inputFeedbackSuppressed=false;errorShownAt=0;
  recorder={};hal::input::a=hal::input::b=hal::input::c=false;startOk=soundOk=captureOk=queueOk=hapticsOn=hapticOk=true;feedbackStage=0;lastCameraActivityAt=clockMs;}
-void press(){hal::input::b=true;shutterInput({hal::input::EventType::ButtonB_Press});}
+void press(){int before=pressMarks;hal::input::b=true;shutterInput({hal::input::EventType::ButtonB_Press});if(!clipActive)assert(pressMarks==before+1);}
 void release(){hal::input::b=false;shutterInput({hal::input::EventType::ButtonB_Release});shutterInput({hal::input::EventType::ButtonB_Tap});}
 int main(){
  reset();current=View::Opening;session.preparation=Session::Preparation::Pending;
@@ -139,15 +160,27 @@ int main(){
  reset();press();hal::input::a=true;clockMs+=1200;tick(0);release();assert(trace.empty()&&!clipActive);
  for(bool sound:{false,true})for(bool admitted:{false,true}){
   reset();soundOk=sound;hapticOk=admitted;press();clockMs+=200;release();
-  assert(trace=="expose;haptic;white;flush;photo;clear;flush;write;draw;flush;");
+  assert(trace=="CAPTURE;flush;expose;white;flush;haptic;photo;clear;flush;write;restore;metadata;queue;SAVED;flush;");
+  trace.clear();tick(100);assert(trace.empty()); // same loop as the shot
+  tick(++clockMs);assert(trace=="preview;");
   assert(inputFeedbackSuppressed); // No delayed navigator Select after capture.
  }
- reset();hapticsOn=false;press();release();assert(trace=="expose;white;flush;photo;clear;flush;write;draw;flush;");
+ reset();hapticsOn=false;press();release();assert(trace=="CAPTURE;flush;expose;white;flush;photo;clear;flush;write;restore;metadata;queue;SAVED;flush;");
+ reset();writeOk=false;press();release();assert(feedbackStage==6&&trace.find("SAVED;")==std::string::npos);writeOk=true;
+ reset();feedbackStage=3;
+ transitionFlushPending=true;hal::display::spiBusy=true;
+ advanceShutter();assert(trace.empty()&&transitionFlushPending);
+ hal::display::spiBusy=false;advanceShutter();assert(trace=="flush;"&&!transitionFlushPending);trace.clear();
+ advanceShutter();assert(trace.empty()); // fade completion cannot announce a save
+ reset();feedbackStage=3;transitionPulse=transitionFlushPending=renderingCue=true;
+ transitionAt=clockMs;clockMs+=140;advanceShutter();
+ assert(trace=="clear;"&&!transitionPulse&&transitionFlushPending); // stale fade discarded
+ advanceShutter();assert(trace=="clear;flush;"&&!transitionFlushPending);
  reset();queueOk=false;press();release();assert(feedbackStage==8);
- reset();captureOk=false;press();release();assert(trace=="expose;draw;flush;");
+ reset();captureOk=false;press();release();assert(trace=="CAPTURE;flush;expose;draw;flush;");
  assert(inputFeedbackSuppressed); // Failed captures must not announce success.
  reset();tutorialCapture=true;press();clockMs+=1300;tick(0);assert(!clipActive);release();
- assert(trace=="expose;haptic;white;flush;photo;clear;flush;write;sensor-close;pop;");
+ assert(trace=="CAPTURE;flush;expose;white;flush;haptic;photo;clear;flush;write;restore;metadata;sensor-close;pop;");
  assert(tutorialPhoto.sequence==5&&tutorialPhoto.capturedAtUnix==42&&!strcmp(tutorialPhoto.path,"/photo.jpg"));
  reset();assert(beginVideo());recorder.saved=false;recorder.active=false;trace.clear();tick(0);
  assert(trace=="close;open;restore;"); // Failed recordings do not announce a saved clip.

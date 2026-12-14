@@ -3,9 +3,17 @@
 #include "core/cine_isp.h"
 class JPEGDEC;
 namespace services {
+namespace photos { struct Target; }
 namespace camera { class VideoRecording; }
 namespace cine_camera {
 using ColorMode = core::cine::ColorMode;
+struct CaptureFeedback {
+  // UI task only. The sound may overlap storage. Neither callback re-enters capture.
+  CaptureFeedback(void (*ready)() = nullptr, void (*sound)() = nullptr)
+      : frameReady(ready), duringWrite(sound) {}
+  void (*frameReady)();
+  void (*duringWrite)();
+};
 struct Status {
   bool open = false, saved = false, queued = false, previewInterrupted = false;
   uint32_t sequence = 0, capturedAtUnix = 0;
@@ -31,7 +39,7 @@ public:
   // UI task: notify after validating a fresh sensor frame, before storage.
   // Callback may read status/present feedback, but must not mutate this session.
   // Normal captures queue automatically; tutorial review defers admission.
-  bool capture(void (*onFrameReady)() = nullptr, bool enqueueUpload = true);
+  bool capture(const CaptureFeedback& feedback = {}, bool enqueueUpload = true);
   bool beginClip(camera::VideoRecording &recorder, bool hd, bool microphone);
   bool previewClip(camera::VideoRecording &recorder);
   void adjustShutter(int delta);
@@ -64,7 +72,7 @@ private:
   hal::camera::CineIspReadback ispReadback_;
   bool configureExposure(ExposureMode mode, uint32_t shutterUs, unsigned gainQ4);
   bool switchStillSize(bool fullResolution, const hal::camera::CineIspRequest& settings);
-  bool saveStill(void (*onFrameReady)(), bool enqueueUpload);
+  bool acquireStill(photos::Target& target, hal::camera::CameraFrame& frame, bool enqueueUpload);
   void releaseIspPreview();
   bool renderIspPreview(const hal::camera::CameraFrame &frame, bool (*shouldAbort)(void *),
                         void *context);

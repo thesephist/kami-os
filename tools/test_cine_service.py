@@ -16,7 +16,24 @@ with tempfile.TemporaryDirectory(prefix="cine-service-") as td:
         "Arduino.h",
         "#pragma once\n#include <stdint.h>\n#include <stddef.h>\n#include <stdio.h>\n#include <string.h>\n",
     )
-    put('services/gallery_receipt.h','extern bool reviewStorage;namespace services {namespace gallery_receipt {inline bool holdForReview(const char*){return reviewStorage;}}}')
+    put("hal/hal_tasks.h", r"""#pragma once
+#include <cassert>
+extern bool slotBusy;
+extern void (*pending)(void*);
+extern void* pendingArg;
+extern int64_t clockUs;
+inline void delay(unsigned ms){if(!pending){clockUs+=ms*1000;return;}auto f=pending;pending=nullptr;f(pendingArg);}
+namespace hal {namespace tasks {
+enum class Id {PhotoWrite};
+inline bool spawn(Id,void(*f)(void*),void* ctx){
+ if(slotBusy)return false;
+ pending=f;pendingArg=ctx;return true;
+}
+inline void recordCurrentStack(Id){}
+inline void deleteCurrent(Id){}
+}}
+""")
+    put('services/gallery_receipt.h','extern bool reviewStorage;extern unsigned owners;namespace services {namespace gallery_receipt {inline bool recordOwnerAtCapture(const char*){++owners;return true;}inline bool holdForReview(const char*){return reviewStorage;}}}')
     put(
         "esp_camera.h",
         "#pragma once\nconstexpr int FRAMESIZE_QXGA=20,PIXFORMAT_JPEG=4;\n",
@@ -47,29 +64,24 @@ namespace services{namespace camera{class Session{public:
 };}}
 """,
     )
-    put(
-        "services/photo_storage.h",
-        r"""#pragma once
-#include <stdint.h>
-#include <stddef.h>
-namespace services{namespace photos{struct Target{uint32_t sequence=0,capturedAtUnix=0;char path[64]={};bool valid()const{return sequence!=0;}};bool initialize();Target prepare();void markCaptured(Target&);bool enqueue(const Target&);bool write(const Target&,const uint8_t*,size_t);bool write(const Target&,const uint8_t*,size_t,const uint8_t*,size_t);}}
-""",
-    )
-    put(
-        "hal/hal_sd.h",
-        "#pragma once\n#include <stddef.h>\n#include <stdint.h>\nnamespace hal{namespace sd{bool ensureDir(const char*);bool writeFile(const char*,const uint8_t*,size_t);}}\n",
-    )
+    # Use the production photo storage and SD declarations with fake I/O.
+    put("SPI.h", "#pragma once\n")
     put(
         "test.cpp",
         r"""
 #include "services/cine_camera.h"
 #include "services/photo_storage.h"
+#include "hal/hal_sd.h"
+#include "hal/hal_tasks.h"
 #include <cassert>
 #include <climits>
 #include <vector>
 #include <map>
 #include <string>
 int allocations=0,budget=-1;int64_t clockUs=0;bool running=false,reserved=false,held=false,stopBlocked=false,failInit=false,failRead=false,failDecode=false,failWrite=false,failMeta=false,failTelemetry=false,failIsp=false,stale=false,badFrame=false;
+bool slotBusy=false;void (*pending)(void*)=nullptr;void* pendingArg=nullptr;unsigned owners=0;
+void during(){assert(held);assert(bool(pending)!=slotBusy);}
+
 bool fullSize=false;unsigned feedback=0;void cue(){assert(held&&fullSize);++feedback;}
 unsigned queued=0,marked=0;bool failQueue=false;uint32_t captureTime=1700000001;std::string queuedPath;
 unsigned liveUs=10000,liveGain=32;
@@ -80,11 +92,11 @@ namespace core{namespace device{const char* firmwareVersion(){return firmware;}}
 std::vector<uint8_t> embeddedExif;
 namespace hal{namespace camera{
 bool readJpegShutter(ShutterInfo* p){if(failTelemetry)return false;p->valid=true;p->manual=false;p->actualUs=liveUs;p->gainQ4=liveGain;p->vts=1564;p->frameUs=75000;return true;}
-}namespace sd{bool ensureDir(const char*){return true;}bool writeFile(const char* path,const uint8_t* data,size_t n){if(failMeta)return false;files[path].assign(data,data+n);return true;}}}
+}namespace sd{bool ensureDir(const char*){return true;}bool writePhotoFile(const char* path,const FilePart* part,size_t count,bool exclusive){assert(count==1&&!exclusive);auto data=part->data;auto n=part->length;if(failMeta)return false;files[path].assign(data,data+n);return true;}}}
 namespace services{namespace photos{
 bool initialize(){return true;}Target prepare(){Target t;t.sequence=++sequence;snprintf(t.path,sizeof(t.path),"/photos/IMG_%05u.jpg",sequence);return t;}
 void markCaptured(Target& t){assert(held);++marked;t.capturedAtUnix=captureTime;}
-bool enqueue(const Target& t){assert(!held&&files.count(t.path)&&t.capturedAtUnix==captureTime);++queued;queuedPath=t.path;return !failQueue;}
+bool enqueueCapture(const Target& t){assert(!held&&!fullSize&&files.count(t.path)&&t.capturedAtUnix==captureTime);++queued;queuedPath=t.path;return !failQueue;}
 bool write(const Target& t,const uint8_t* data,size_t n){if(failWrite)return false;files[t.path].assign(data,data+n);return true;}
 bool write(const Target& t,const uint8_t* data,size_t n,const uint8_t* exif,size_t count){assert(!count||(count>10&&count<=512&&exif[0]==255&&exif[1]==225));embeddedExif.assign(exif,exif+count);return write(t,data,n);}
 }namespace camera{
@@ -134,6 +146,15 @@ int main(){using services::cine_camera::Session;using services::cine_camera::Col
  clockUs+=1000000;std::string overlongVersion(90,'x');firmware=overlongVersion.c_str();assert(c.capture()&&embeddedExif.empty()&&strstr(c.status().message,"metadata failed"));meta=std::string(files[c.status().metadataPath].begin(),files[c.status().metadataPath].end());assert(meta.find("\"embedded_exif\":false")!=std::string::npos);firmware="v1.0.5";
  clockUs+=1000000;failMeta=true;assert(c.capture()&&strstr(c.status().message,"metadata failed"));failMeta=false;
  clockUs+=1000000;failWrite=true;assert(!c.capture()&&!held&&!c.status().saved);failWrite=false;
+ for(bool busy:{true,false})for(bool fail:{true,false}){
+   slotBusy=busy;failWrite=fail;clockUs+=1000000;const unsigned ownersBefore=owners;
+   assert(c.capture({cue,during})==!fail);
+   assert(!held&&!pending&&!fullSize&&owners==ownersBefore+!fail);
+ }
+ slotBusy=failWrite=false;
+ // No artificial time advance between successful shots. Each must pass the guard.
+ clockUs+=1000000;
+ for(int shot=0;shot<4;++shot)assert(c.capture({cue,during})&&!held&&!fullSize&&c.status().queued);
  // Every valid saved still is admitted exactly once, after releasing its frame.
  // A failed save never queues; queue failure preserves the local photo for retry.
  clockUs+=1000000;auto beforeQueued=queued;auto beforeMarked=marked;

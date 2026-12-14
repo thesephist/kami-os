@@ -37,42 +37,44 @@ void markCaptured(Target& target) {
     target.capturedAtUnix = core::time::isSynced() ? static_cast<uint32_t>(::time(nullptr)) : 0;
 }
 bool write(const Target& target, const uint8_t* jpeg, size_t length) {
-    if (!target.valid()) return false;
-    const bool saved = hal::sd::writeFile(target.path, jpeg, length);
-    if (!saved) hal::sd::removeFile(target.path);
-    // Owner = account signed in when the photo was saved (or none signed out).
-    // A failed write only leaves it unowned: the first account to check claims it.
-    if (saved) (void)gallery_receipt::recordOwnerAtCapture(target.path);
-    if (saved && !gallery_receipt::suppressed(target.path)) {
-        if(!media_upload_index::remember("image",target.path,"image/jpeg",false,target.capturedAtUnix))photo_upload_backlog::changed();
-        if(auto* queue=uploads::readyQueue())photo_upload_backlog::saved(queue->counts());
-    }
-    return saved;
+    return write(target, jpeg, length, nullptr, 0);
 }
 bool write(const Target& target, const uint8_t* jpeg, size_t length,
            const uint8_t* exif, size_t exifLength) {
-    if (!exifLength) return write(target, jpeg, length);
-    const size_t offset = core::cine::exifInsertionOffset(jpeg, length);
-    if (!target.valid() || !offset || !exif || exifLength < 10 ||
-        exifLength > core::cine::exifCapacity || exif[0] != 0xff || exif[1] != 0xe1 ||
-        ((size_t(exif[2]) << 8) | exif[3]) != exifLength - 2 ||
-        memcmp(exif + 4, "Exif\0\0", 6)) return false;
-    const hal::sd::FilePart parts[] = {{jpeg, offset}, {exif, exifLength},
-                                     {jpeg + offset, length - offset}};
-    const bool saved = hal::sd::writeFileParts(target.path, parts, 3);
-    if (!saved) hal::sd::removeFile(target.path);
-    // Owner = account signed in when the photo was saved (or none signed out).
-    // A failed write only leaves it unowned: the first account to check claims it.
-    if (saved) (void)gallery_receipt::recordOwnerAtCapture(target.path);
-    if (saved && !gallery_receipt::suppressed(target.path)) {
-        if(!media_upload_index::remember("image",target.path,"image/jpeg",false,target.capturedAtUnix))photo_upload_backlog::changed();
-        if(auto* queue=uploads::readyQueue())photo_upload_backlog::saved(queue->counts());
+    if (!target.valid() || !jpeg || !length) return false;
+    hal::sd::FilePart parts[3] = {{jpeg, length}};
+    if (exifLength) {
+        const size_t offset = core::cine::exifInsertionOffset(jpeg, length);
+        if (!offset || !exif || exifLength < 10 || exifLength > core::cine::exifCapacity ||
+            exif[0] != 0xff || exif[1] != 0xe1 ||
+            ((size_t(exif[2]) << 8) | exif[3]) != exifLength - 2 ||
+            memcmp(exif + 4, "Exif\0\0", 6)) return false;
+        parts[0].length = offset;
+        parts[1] = {exif, exifLength};
+        parts[2] = {jpeg + offset, length - offset};
     }
-    return saved;
+    return hal::sd::writePhotoFile(target.path, parts, exifLength ? 3 : 1, true);
+}
+static bool requestUpload(const Target& saved) {
+    return uploads::queue().enqueue("image", saved.path, "image/jpeg", false, saved.capturedAtUnix);
+}
+bool enqueueCapture(const Target& saved) {
+    if (!saved.valid()) return false;
+    // enqueue already commits and verifies the media index, including overflow.
+    // Retry the index separately only when admission failed.
+    const bool accepted = requestUpload(saved);
+    if (!accepted) {
+        if (!hal::sd::exists(saved.path) || gallery_receipt::suppressed(saved.path)) return false;
+        if (!media_upload_index::remember("image", saved.path, "image/jpeg", false, saved.capturedAtUnix))
+            photo_upload_backlog::changed();
+    }
+    auto* queue = uploads::readyQueue();
+    if (queue) photo_upload_backlog::saved(queue->counts());
+    return accepted || queue != nullptr;
 }
 bool enqueue(const Target& saved) {
-    if(!saved.valid())return false;
-    if(uploads::queue().enqueue("image", saved.path, "image/jpeg", false, saved.capturedAtUnix))return true;
+    if (!saved.valid()) return false;
+    if (requestUpload(saved)) return true;
     // Saved originals remain pending on SD even when the scheduling window is full.
     return hal::sd::exists(saved.path) && uploads::readyQueue()!=nullptr &&
            !gallery_receipt::suppressed(saved.path);

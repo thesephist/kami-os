@@ -55,6 +55,7 @@ static constexpr Spec kSpecs[] = {
     { "camera_audio", CORE_SVC,   PRIO_REALTIME,     6144 },
     { "video_capture",CORE_SVC,   PRIO_SERVICE,      4096 },
     { "video_preview",CORE_SVC,   PRIO_BACKGROUND,   6144 },
+    { "photo_write",  CORE_SVC,   PRIO_SERVICE,      8192 },
 };
 
 static_assert(sizeof(kSpecs) / sizeof(kSpecs[0]) == (size_t)Id::_Count,
@@ -103,7 +104,9 @@ static_assert(kSpecs[(size_t)Id::UploadQ].stackBytes <= kNetworkStackBytes &&
 static_assert(kSpecs[(size_t)Id::QrScan].stackBytes <= kNetworkStackBytes &&
               kSpecs[(size_t)Id::QrScan].core == CORE_SVC,
               "QR scanner must fit the shared internal network stack");
-static bool usesNetworkStack(Id id) { return id == Id::UploadQ || id == Id::NetPoll || id == Id::OtaDownload || id == Id::GgWave || id == Id::VideoCapture || id == Id::QrScan; }
+static_assert(kSpecs[(size_t)Id::PhotoWrite].stackBytes <= kNetworkStackBytes &&
+              kSpecs[(size_t)Id::PhotoWrite].core == CORE_SVC, "Photo writer must fit network slot");
+static bool usesNetworkStack(Id id) { return id == Id::PhotoWrite || id == Id::UploadQ || id == Id::NetPoll || id == Id::OtaDownload || id == Id::GgWave || id == Id::VideoCapture || id == Id::QrScan; }
 static_assert(kSpecs[(size_t)Id::Mp3Play].stackBytes == kPlaybackStackBytes &&
               kSpecs[(size_t)Id::WavPlay].stackBytes == kPlaybackStackBytes &&
               kSpecs[(size_t)Id::Mp3Play].core == CORE_SVC &&

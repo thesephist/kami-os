@@ -15,6 +15,11 @@ void image(C &c, const uint16_t *source, unsigned width, unsigned height, unsign
     c.fillRect(0, 0, 280, 240, 0);
     return;
   }
+  // Opaque shutter flash has no contribution from the underlying preview.
+  if (pulseAlpha == 15) {
+    c.fillRect(0, 0, 280, 240, 0xffff);
+    return;
+  }
   uint16_t row[280], sourceX[280];
   // Stock's center280 of a320x240 feed: same aspect-preserving center crop.
   for (unsigned x = 0; x < 280; ++x)

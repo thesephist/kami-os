@@ -92,6 +92,9 @@ bool dirtyBand(int band, int& left, int& right);
 // Bounds are canvas rows [top,bottom); failed/skipped flushes never notify.
 void setFlushObserver(void (*observer)(uint32_t completedMs, int top, int bottom));
 void flush();
+// Like flush(), but keep dirty regions pending and return false on SPI
+// contention so a caller feeding audio can refill before retrying.
+bool tryFlush();
 // UI-thread callback between long flush phases, outside the SPI lock. Used by
 // live voice to drain its short DMA ring during full-screen animations.
 void setFlushService(void (*service)());

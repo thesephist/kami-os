@@ -136,7 +136,7 @@ int main(){
  files.clear();files[std::string(R)+".tmp"]="v2\nowner "+tag('C')+"\n";assert(classify(P,false)==Ownership::Mine);
  // Write failures report false and leave the previous receipt.
  files.clear();assert(claim(P));before=files[R];
- failWrite=true;assert(!remember(P,length,stamp)&&files[R]==before);failWrite=false;
+ failWrite=true;assert(claim(P)&&files[R]==before);assert(!remember(P,length,stamp)&&files[R]==before);failWrite=false;
  failReplace=true;assert(!decline(P));failReplace=false;assert(classify(P,false)==Ownership::Mine);
  // Ceiling: 70 distinct accounts deliver; the file keeps the newest 64 sent lines.
  files.clear();mapping.clear();

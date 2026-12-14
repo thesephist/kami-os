@@ -95,7 +95,7 @@ void notePlaybackActivity(uint32_t doneAtMs) {
     s_doneAtMs = doneAtMs;
 }
 
-void endPlaybackSessionIfIdle(uint32_t now) {
+static void releaseIdleSession(uint32_t now, bool keepCodec) {
     if (!s_sessionActive) return;
     if (s_ownedTxGen != hal::audio::txGeneration()) {
         s_sessionActive = false;
@@ -106,8 +106,14 @@ void endPlaybackSessionIfIdle(uint32_t now) {
     if ((int32_t)(now - s_doneAtMs) >= 0) {
         hal::audio::txEnd();
         s_sessionActive = false;
-        s_playbackConfigured = false;
+        // txEnd stops I2S but leaves the DAC registers intact. A drained cue
+        // can reuse them until ensurePlaybackCodec sees a generation change.
+        if (!keepCodec) s_playbackConfigured = false;
     }
+}
+
+void endPlaybackSessionIfIdle(uint32_t now) {
+    releaseIdleSession(now, false);
 }
 
 void resetPlaybackSessionState() {
@@ -171,7 +177,7 @@ bool playAndRelease(const PcmClip& clip, void (*progress)()) {
     }
     const uint32_t now = millis();
     notePlaybackActivity(now);
-    endPlaybackSessionIfIdle(now);
+    releaseIdleSession(now, played && drained);
     return played && drained;
 }
 

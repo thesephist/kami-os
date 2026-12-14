@@ -83,6 +83,10 @@ bool writeFile(const char* path, const uint8_t* data, size_t len);
 struct FilePart { const uint8_t* data; size_t length; };
 bool writeFileParts(const char* path, const FilePart* parts, size_t count);
 
+// Camera originals use exclusive creation. Success requires every write,
+// filesystem sync and close. Release shared SPI between payload chunks.
+bool writePhotoFile(const char* path, const FilePart* parts, size_t count, bool exclusive);
+
 // Append binary data to a file; returns true if written length == len.
 bool appendFile(const char* path, const uint8_t* data, size_t len);
 

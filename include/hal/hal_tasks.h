@@ -79,6 +79,7 @@ enum class Id : uint8_t {
     VideoMic, // Concurrent video microphone RX; same camera_audio task profile
     VideoCapture, // Exclusive camera reader -> recording queue / latest preview
     VideoPreview, // Optional camera/playback JPEG decode; no display access
+    PhotoWrite, // Borrow the idle network stack while Camera holds its reservation
     _Count      // sentinel — do not use
 };
 

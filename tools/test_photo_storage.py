@@ -14,12 +14,9 @@ namespace services {namespace uploads {bool ensureInit();Queue& queue();inline Q
 ''')
     write('services/photo_upload_backlog.h','#include "services/uploads.h"\nnamespace services {namespace photo_upload_backlog {inline void changed(){}inline void saved(const Queue::Counts&) {}}}')
     write('services/gallery_receipt.h','#include <string>\nextern bool reviewHeld; extern std::string ownerRecorded; namespace services {namespace gallery_receipt {inline bool suppressed(const char*){return reviewHeld;}inline bool recordOwnerAtCapture(const char* p){ownerRecorded=p;return true;}}}')
-    write('services/media_upload_index.h','namespace services {namespace media_upload_index {inline bool remember(const char*,const char*,const char*,bool,unsigned){return true;}}}')
-    write('hal/hal_sd.h',r'''#pragma once
-#include <stddef.h>
-#include <stdint.h>
-namespace hal {namespace sd {bool ensureDir(const char*);bool ensureMediaMounted();bool mounted();bool exists(const char*);bool writeFile(const char*,const uint8_t*,size_t);struct FilePart{const uint8_t* data;size_t length;};bool writeFileParts(const char*,const FilePart*,size_t);bool removeFile(const char*);}}
-''')
+    write('services/media_upload_index.h','extern int indexRetries;namespace services {namespace media_upload_index {inline bool remember(const char*,const char*,const char*,bool,unsigned){++indexRetries;return true;}}}')
+    write('Arduino.h', '#pragma once\n#include <stdint.h>\n')
+    write('SPI.h', '#pragma once\n')
     write('core/board_time.h', '#pragma once\n#include <time.h>\nnamespace core {namespace time {bool isSynced();}}\n')
     write('main.cpp',r'''
 #include "services/photo_storage.h"
@@ -33,7 +30,7 @@ namespace hal {namespace sd {bool ensureDir(const char*);bool ensureMediaMounted
 bool synced=true,reviewHeld=false; uint32_t sentCapture=0; std::string ownerRecorded;
 namespace core {namespace time {bool isSynced(){return synced;}}}
 bool mounted=true,dirOk=true,initOk=true,writeOk=true,queueOk=true;
-int initializes=0,directories=0,writes=0,deletes=0,queued=0;
+int indexRetries=0,initializes=0,directories=0,writes=0,deletes=0,queued=0;
 uint32_t seq=42;std::string generated="/upload/IMG_00042.jpg";bool counting=false;int generatedCount=0;
 std::map<std::string,std::string> files;Queue q;
 namespace services {namespace uploads {bool ensureInit(){++initializes;return initOk;}Queue& queue(){return q;}}}
@@ -48,7 +45,11 @@ bool mounted(){return ::mounted;}
 bool ensureDir(const char*p){++directories;assert(!strcmp(p,"/photos"));return dirOk;}
 bool exists(const char*p){return files.count(p);}
 bool writeFile(const char*p,const uint8_t*data,size_t n){++writes;files[p]=writeOk?std::string((const char*)data,n):"partial";return writeOk;}
-bool writeFileParts(const char*,const FilePart*,size_t){assert(false);return false;}
+bool writePhotoFile(const char* path,const FilePart* parts,size_t n,bool exclusive){
+ assert(exclusive&&n==1);if(files.count(path))return false;
+ if(writeFile(path,parts->data,parts->length))return true;
+ removeFile(path);return false;
+}
 bool removeFile(const char*p){++deletes;return files.erase(p);}
 }}
 int main(){namespace photos=services::photos;
@@ -64,10 +65,13 @@ const auto captured=target.capturedAtUnix;
 synced=false; // Losing time later must not overwrite the original capture.
 uint8_t jpeg[]={0xff,0xd8,1,0xff,0xd9};
 assert(photos::write(target,jpeg,sizeof(jpeg)));assert(files[target.path].size()==sizeof(jpeg));
-assert(ownerRecorded==target.path); // owner recorded at save time
-assert(photos::enqueue(target)&&queued==1&&sentCapture==captured);
-queueOk=false;assert(photos::enqueue(target)&&files.count(target.path)&&sentCapture==captured);
-reviewHeld=true;assert(!photos::enqueue(target)); // Failed approval-marker removal is not accepted backlog work.
+assert(ownerRecorded.empty()); // the capture worker binds ownership after JPEG close
+assert(photos::enqueueCapture(target)&&queued==1&&sentCapture==captured);
+assert(indexRetries==0);
+queueOk=false;assert(photos::enqueueCapture(target)&&files.count(target.path)&&sentCapture==captured);
+assert(indexRetries==1);
+assert(photos::enqueue(target)&&indexRetries==1); // later approval never reindexes a fresh capture
+reviewHeld=true;assert(!photos::enqueueCapture(target)&&indexRetries==1);assert(!photos::enqueue(target)); // Failed approval-marker removal is not accepted backlog work.
 reviewHeld=false;
 auto unknown=target;photos::markCaptured(unknown);assert(unknown.capturedAtUnix==0);
 assert(!photos::prepare().valid());assert(writes==1&&deletes==0); // collision leaves existing photo untouched
@@ -91,4 +95,4 @@ seq=116;target=photos::prepare();assert(target.valid()&&target.sequence==116);
 ''')
     subprocess.run(['c++','-std=c++11','-fsanitize=address,undefined','-I'+str(root),'-I'+str(ROOT/'include'),str(ROOT/'src/services/photo_storage.cpp'),str(ROOT/'src/core/cine_exif.cpp'),str(root/'main.cpp'),'-o',str(root/'test')],check=True)
     subprocess.run([str(root/'test')],check=True)
-print('PASS photo naming/metadata, owner recorded only for saved photos, collisions (skips taken names, bounded), path bounds, partial-write cleanup and queue-failure retention under sanitizers')
+print('PASS photo naming/metadata, receipt deferred to capture session, collisions (skips taken names, bounded), path bounds, partial-write cleanup and queue-failure retention under sanitizers')

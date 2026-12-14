@@ -53,6 +53,23 @@ inline Queue* readyQueue(){return &queue();}
 namespace core {namespace time {bool isSynced(){return false;}}}
 std::map<std::string,std::vector<uint8_t>> files;
 int locks=0,opens=0,closes=0,writes=0,failPart=-1;bool failOpen=false;
+#include <fcntl.h>
+bool failSync=false,failClose=false;
+int syncs=0;
+std::string active;
+int checkedOpen(const char* path,int flags,int) {
+ assert(locks==1 && (flags & O_EXCL)); ++opens;
+ if(failOpen) return -1;
+ active=path;files[active].clear();return 3;
+}
+int checkedSync(int fd){assert(locks==1&&fd==3);++syncs;return failSync?-1:0;}
+int checkedClose(int fd){assert(locks==1&&fd==3);++closes;return failClose?-1:0;}
+int checkedUnlink(const char* path){assert(locks==1&&active==path);files.erase(path);return 0;}
+ssize_t checkedWrite(int fd,const uint8_t* data,size_t n){
+ assert(locks==1&&fd==3&&n<=8192);
+ size_t len=writes++==failPart?n-1:n;
+ files[active].insert(files[active].end(),data,data+len);return len;
+}
 struct File {
  std::string path;bool valid;
  explicit operator bool()const{return valid;}
@@ -61,11 +78,15 @@ struct File {
 };
 struct FakeSD {File open(const char* path,int){assert(locks==1);++opens;if(!failOpen)files[path].clear();return {path,!failOpen};}}SD;
 constexpr int FILE_WRITE=0;
-namespace hal {namespace bus {void lockSpi(){assert(locks++==0);}void unlockSpi(){assert(--locks==0);}}
-namespace sd {static bool s_mounted=true;bool ensureMediaMounted(){return s_mounted;}bool exists(const char* p){return files.count(p);}
+namespace hal {namespace bus {bool lockSpi(){assert(locks++==0);return true;}void unlockSpi(){assert(--locks==0);}}
+namespace sd {static bool s_mounted=true;constexpr char kMountPath[]="";bool ensureMediaMounted(){return s_mounted;}bool exists(const char* p){return files.count(p);}
  bool mounted(){return s_mounted;}bool ensureDir(const char*){return true;}
  bool removeFile(const char* p){assert(locks==0);return files.erase(p)>0;}
 '''
+    writer = function(source, "bool writePhotoFile(")
+    for name in ["open", "write", "fsync", "close", "unlink"]:
+        writer = writer.replace("::" + name + "(", "checked" + ("Sync" if name=="fsync" else name.title()) + "(")
+    cpp += writer + "\n"
     cpp += function(source, "bool writeFileParts(") + "\n" + function(source, "bool writeFile(")
     cpp += r'''
 }}
@@ -107,6 +128,14 @@ int main(int argc,char** argv){assert(argc==3);std::ifstream input(argv[1],std::
  auto noApp0=jpeg;noApp0.erase(noApp0.begin()+2,noApp0.begin()+insertion);assert(core::cine::exifInsertionOffset(noApp0.data(),noApp0.size())==2);
  assert(services::photos::write(target,noApp0.data(),noApp0.size(),guard.data,size));
  for(int part=0;part<3;++part){writes=0;failPart=part;assert(!services::photos::write(target,jpeg.data(),jpeg.size(),guard.data,size));assert(!files.count(target.path)&&locks==0);}failPart=-1;
+ for (int failure=0;failure<2;++failure) {
+  failSync=failure==0;failClose=failure==1;
+  int c=closes,f=syncs;
+  assert(!services::photos::write(target,jpeg.data(),jpeg.size(),guard.data,size));
+  assert(locks==0&&closes==c+1&&syncs==f+1&&!files.count(target.path));
+ }failSync=failClose=false;
+ std::vector<uint8_t> large(170000,0xab);writes=0;
+ assert(services::photos::write(target,large.data(),large.size())&&writes>20&&files[target.path]==large);
  failOpen=true;assert(!services::photos::write(target,jpeg.data(),jpeg.size(),guard.data,size)&&locks==0);failOpen=false;
  int before=opens;assert(!services::photos::write({},jpeg.data(),jpeg.size(),guard.data,size));assert(!services::photos::write(target,jpeg.data(),jpeg.size(),nullptr,size));assert(opens==before);
  uint8_t badBlock[512];memcpy(badBlock,guard.data,size);badBlock[2]=0;badBlock[3]=0;assert(!services::photos::write(target,jpeg.data(),jpeg.size(),badBlock,size));assert(opens==before);
@@ -156,4 +185,4 @@ int main(int argc,char** argv){assert(argc==3);std::ifstream input(argv[1],std::
             assert exposure.denominator == 1_000_000
         absent = {0x829D, 0x8827, 0x920A, 0xA405, 0xA431, 0xA432, 0xA433, 0xA434, 0xA435}
         assert not absent.intersection(fields) and 0x8825 not in exif
-print("PASS production Cine EXIF + storage + SD multipart writes: independent tag/pixel parsing, trusted and unknown capture time, bounds/alignment, all Color names, short writes, cleanup and original-byte preservation; ASan/UBSan")
+print("PASS production Cine EXIF + storage + SD multipart writes: independent tag/pixel parsing, trusted and unknown capture time, bounds/alignment, all Color names, short writes, sync/close failures, cleanup and original-byte preservation; ASan/UBSan")
