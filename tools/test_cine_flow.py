@@ -46,7 +46,7 @@ with tempfile.TemporaryDirectory(prefix="cine-flow-check-") as td:
     sunny = frames["color-sunny"].crop(region)
     for mode in ("gold", "portra", "mono", "cool", "vivid"):
         assert ImageChops.difference(sunny, frames["color-" + mode].crop(region)).getbbox(), mode
-    # Native list geometry and the TFT midpoint-circle raster, not a smooth circle.
+    # Native list geometry at the rounded selection corner.
     assert menu.getpixel((14, 40)) == (255, 255, 255)
     assert menu.getpixel((19, 40)) == (0, 0, 0)
     assert menu.getpixel((14, 45)) == (0, 0, 0)

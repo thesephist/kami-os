@@ -7,6 +7,7 @@
 #include "ui/cine_camera_view.h"
 #include "core/cine_controls.h"
 #include "ui/list_row.h"
+#include "ui/rounded_fill.h"
 #include "ui/layout_metrics.h"
 #include "ui/default_font_metrics.h"
 #include "ui/safe_area_draw.h"
@@ -83,6 +84,8 @@ struct Box {
   int16_t x, y, w, h;
 };
 struct Node {
+  bool smoothFill = false;
+  uint16_t bgColor = 0xffff;
   Box rect;
   std::string text;
   uint16_t fg = 0, bg = 0;
@@ -128,7 +131,10 @@ struct Scene {
                               : n.align == TextAlign::MiddleCenter ? MC_DATUM
                                                                    : TL_DATUM;
         safe_area::drawLabel(c, n.text.c_str(), {n.rect.x, n.rect.y, n.rect.w, n.rect.h}, datum, 1);
-      } else if (n.radius)
+      } else if (n.radius && n.smoothFill)
+        rounded_fill::draw(c, {float(n.rect.x), float(n.rect.y), float(n.rect.w), float(n.rect.h), float(n.radius)},
+                           n.bg, n.bgColor, {n.rect.x, n.rect.y, n.rect.w, n.rect.h});
+      else if (n.radius)
         c.fillRoundRect(n.rect.x, n.rect.y, n.rect.w, n.rect.h, n.radius, n.bg);
       else
         c.fillRect(n.rect.x, n.rect.y, n.rect.w, n.rect.h, n.bg);
@@ -241,7 +247,7 @@ int main(int argc, char **argv) {
       ui::scene::Scene scene;
       build(scene, 280, 240);
       scene.render(c);
-      ui::drawBarGlyphs(c, 280, 38, 4, 99, false, true, false, "--:--", 0, false, false, false, 0, 0, 0,
+      ui::drawBarGlyphs(c, 280, 38, 4, 99, false, true, false, "--:--", 0, false, false, false, 0, 0, 0, 0xff,
                         0xffff);
       std::string id = selected == 0   ? "settings-ss"
                        : selected == 1 ? "settings-color"
@@ -256,7 +262,7 @@ int main(int argc, char **argv) {
     ui::scene::Scene scene;
     build(scene, 280, 240);
     scene.render(c);
-    ui::drawBarGlyphs(c, 280, 38, 4, 99, false, true, false, "--:--", 0, false, false, false, 0, 0, 0,
+    ui::drawBarGlyphs(c, 280, 38, 4, 99, false, true, false, "--:--", 0, false, false, false, 0, 0, 0, 0xff,
                       0xffff);
     c.save(out + (state == View::Opening ? "/preparing.ppm" : "/error.ppm"));
   }
@@ -269,7 +275,7 @@ int main(int argc, char **argv) {
   centered("Opening", mid - 36, 1, kUiMuted);
   centered("Camera", mid - 6, 3, kUiFg);
   centered("...", mid + 28, 1, kUiAccent);
-  ui::drawBarGlyphs(splash, 280, 38, 4, 99, false, true, false, "--:--", 0, false, false, false, 0, 0, 0,
+  ui::drawBarGlyphs(splash, 280, 38, 4, 99, false, true, false, "--:--", 0, false, false, false, 0, 0, 0, 0xff,
                     0xffff);
   splash.save(out + "/opening.ppm");
 }

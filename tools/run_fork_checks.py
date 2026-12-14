@@ -32,6 +32,7 @@ checks = [
     "test_camera_session",
     "test_camera_still",
     "test_photos_navigation",
+    "test_photos_flow",
     "test_photo_library",
     "test_media_gallery",
     "test_photo_storage",

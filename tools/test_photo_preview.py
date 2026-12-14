@@ -14,7 +14,7 @@ with tempfile.TemporaryDirectory(prefix='photo-preview-') as td:
 #include <stddef.h>
 #include <stdint.h>
 struct Surface{bool swap=false;bool getSwapBytes(){return swap;}void setSwapBytes(bool v){swap=v;}void pushImage(int,int,int,int,uint16_t*);};
-namespace hal{namespace display{Surface& tft();bool drawJpegFileScaled(const char*,int,int,int,int);bool drawJpegBufferScaled(const uint8_t*,size_t,int,int,int,int);}}
+namespace hal{namespace display{enum class ImageFit { Contain, Cover };Surface& tft();bool drawJpegFileScaled(const char*,int,int,int,int,ImageFit);bool drawJpegBufferScaled(const uint8_t*,size_t,int,int,int,int,ImageFit);}}
 ''')
  put('main.cpp',r'''
 #include "hal/hal_photo_preview.h"
@@ -32,7 +32,7 @@ unsigned micros(){static unsigned t=0;return ++t;}
 void* heap_caps_malloc(size_t n,int caps){assert(caps==3);if(budget==0)return nullptr;if(budget>0)--budget;void* p=malloc(n);if(p)owned[p]=n;return p;}
 void heap_caps_free(void* p){if(p)assert(owned.erase(p)==1);free(p);}
 void Surface::pushImage(int x,int y,int w,int h,uint16_t* src){++draws;assert(x>=0&&y>=0&&x+w<=280&&y+h<=240);for(int j=0;j<h;++j)for(int i=0;i<w;++i){uint16_t v=src[j*w+i];canvas[(y+j)*280+x+i]=swap?v:uint16_t((v>>8)|(v<<8));}}
-namespace hal{namespace display{Surface& tft(){return output;}bool drawJpegFileScaled(const char*,int,int,int,int){++legacy;return true;}bool drawJpegBufferScaled(const uint8_t*,size_t,int,int,int,int){++buffered;return true;}}
+namespace hal{namespace display{Surface& tft(){return output;}bool drawJpegFileScaled(const char*,int,int,int,int,ImageFit){++legacy;return true;}bool drawJpegBufferScaled(const uint8_t*,size_t,int,int,int,int,ImageFit){++buffered;return true;}}
 namespace sd{
 bool openStream(const char* path,StreamReader* r){auto* v=new std::vector<uint8_t>;std::ifstream file(path,std::ios::binary);if(!file){delete v;return false;}v->assign(std::istreambuf_iterator<char>(file),{});r->handle=v;r->size=fakeSize?fakeSize:v->size();++opened;return true;}
 size_t readStream(StreamReader* r,uint8_t* dst,size_t n){if(readFail)return 0;auto& v=*static_cast<std::vector<uint8_t>*>(r->handle);n=std::min({n,v.size()-r->position,size_t(997)});memcpy(dst,v.data()+r->position,n);r->position+=n;return n;}
@@ -91,7 +91,7 @@ namespace core{namespace watchdog{void feed(){}}}
 struct JPEGDRAW{void* pUser;int x,y,iWidthUsed,iHeight,iWidth;uint16_t* pPixels;};
 '''+block+r'''
 int main(){std::vector<uint16_t> output(240*180+2,0xbeef),input(272*4,0x1234);
- Sink s{output.data()+1,256,192,240,180,0,true};assert(!paint(nullptr));
+ Sink s{output.data()+1,256,192,240,180,0,true,0,0,240,180};assert(!paint(nullptr));
  JPEGDRAW b{&s,0,0,256,4,272,input.data()};assert(paint(&b)&&s.valid&&s.written>0); // padded stride
  for(int which=0;which<7;++which){s.valid=true;JPEGDRAW bad=b;
   if(which==0)bad.x=INT_MAX;if(which==1)bad.y=-1;if(which==2)bad.iWidthUsed=INT_MAX;
